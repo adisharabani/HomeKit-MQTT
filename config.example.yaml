@@ -1,0 +1,36 @@
+# homekit-mqtt configuration.
+
+# The controller identity: the keys your accessories already trust (README: "Getting the keys").
+# It can control the whole home. Keep it readable only by root and this service (640 root:homekit-mqtt).
+identity: /etc/homekit-mqtt/identity.json
+
+# Where the service keeps layout.json (rooms, names, ids, topics — edit it to rename or move things)
+# and accessories.json (what each accessory is, so one that's switched off stays in the layout).
+state: /var/lib/homekit-mqtt
+
+mqtt:
+  host: 127.0.0.1
+  port: 1883
+  prefix: pikit              # topic root: pikit/<Room>/<Accessory>/<Characteristic>
+  # username: homekit-mqtt
+  # password: ...
+  # tls: true
+
+poll: 300                    # seconds between reads of values that don't send events
+refresh: 3600                # seconds between reads of everything, to catch a missed event (0 = never)
+poll_all_models: [HomePod]   # models read in full every `poll`: their events can't be relied on
+
+default_room: Home           # for accessories no layout names yet
+# read_only: true            # publish only; refuse every .../set
+
+# only: ["AA:BB:CC:DD:EE:01", "HomePodSensor 123456 EE01"]   # connect to just these (ids or advertised names)
+# skip: ["Camera Hub 1A2B"]                                    # or to all but these
+
+# Scenes: Apple keeps a home's scenes on its hubs, out of an accessory's reach, so the ones this
+# bridge can run are listed here. pikit/$scenes/<name>/set runs one.
+# scenes:
+#   Good Night:
+#     "Kitchen/Kitchen Light/Power State": 0
+#     "Entrance/Front Door/Lock Mechanism Target State": 1
+
+log_level: INFO

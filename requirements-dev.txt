@@ -1,0 +1,2 @@
+pytest
+HAP-python   # only for tests/e2e (a pretend accessory)

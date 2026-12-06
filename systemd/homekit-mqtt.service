@@ -1,0 +1,23 @@
+# Installed by infra/install.sh to /etc/systemd/system/homekit-mqtt.service.
+[Unit]
+Description=HomeKit (HAP) to MQTT bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/opt/homekit-mqtt/venv/bin/python -m homekit_mqtt -c /etc/homekit-mqtt.yaml
+WorkingDirectory=/opt/homekit-mqtt/app
+Restart=always
+RestartSec=5
+User=homekit-mqtt
+Group=homekit-mqtt
+StateDirectory=homekit-mqtt
+# it holds the home's keys: nothing else on the machine needs to see into it
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

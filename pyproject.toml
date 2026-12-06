@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "homekit-mqtt"
+version = "0.1.0"
+description = "Bridge a HomeKit home to MQTT by talking to the accessories directly (HAP), HomePods included."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["aiohomekit>=4.0.1", "aiomqtt>=2", "PyYAML>=6"]
+
+[project.scripts]
+homekit-mqtt = "homekit_mqtt.__main__:main"
+
+[tool.setuptools]
+packages = ["homekit_mqtt"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
