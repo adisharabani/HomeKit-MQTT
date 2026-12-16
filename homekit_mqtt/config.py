@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 
+from .snapshots import SnapshotConfig
+
 import yaml
 
 
@@ -36,7 +38,12 @@ class Config:
     only: list[str] = field(default_factory=list)
     skip: list[str] = field(default_factory=list)
     scenes: dict[str, dict[str, object]] = field(default_factory=dict)
+    snapshots: SnapshotConfig = field(default_factory=SnapshotConfig)
     log_level: str = "INFO"
+
+    @property
+    def snapshot_dir(self) -> str:
+        return self.snapshots.dir or os.path.join(self.state, "snapshots")
 
     @property
     def layout_path(self) -> str:
@@ -63,7 +70,7 @@ def parse(raw: dict | None) -> Config:
     if not isinstance(raw, dict):
         raise ConfigError("the config isn't a mapping")
     known = {"identity", "state", "mqtt", "poll", "refresh", "poll_all_models", "default_room", "read_only",
-             "only", "skip", "scenes", "log_level"}
+             "only", "skip", "scenes", "snapshots", "log_level"}
     extra = set(raw) - known
     if extra:
         raise ConfigError(f"unknown setting(s): {', '.join(sorted(extra))}")
@@ -84,6 +91,20 @@ def parse(raw: dict | None) -> Config:
     scenes = raw.get("scenes") or {}
     if not isinstance(scenes, dict) or any(not isinstance(v, dict) or not v for v in scenes.values()):
         raise ConfigError("scenes: expected  <name>: { '<Room>/<Accessory>/<Characteristic>': value, … }")
+    sn = raw.get("snapshots") or {}
+    if isinstance(sn, bool):
+        sn = {"enabled": sn}
+    if not isinstance(sn, dict) or set(sn) - set(SnapshotConfig.__dataclass_fields__):
+        raise ConfigError(f"snapshots: expected a mapping of {', '.join(SnapshotConfig.__dataclass_fields__)}")
+    try:
+        d = SnapshotConfig()
+        snapshots = SnapshotConfig(**{k: type(getattr(d, k))(v) for k, v in sn.items()})
+    except (TypeError, ValueError):
+        raise ConfigError("snapshots: a setting has the wrong kind of value") from None
+    if "enabled" not in sn and sn:
+        snapshots.enabled = True
+    if snapshots.per_day < 1 or snapshots.days < 1 or snapshots.max_mb < 1:
+        raise ConfigError("snapshots: per_day, days and max_mb must be at least 1")
     cfg = Config(
         identity=str(raw.get("identity", Config.identity)), state=str(raw.get("state", Config.state)), mqtt=mqtt,
         poll=_number(raw, "poll", 300, 5), refresh=_number(raw, "refresh", 3600, 60),
@@ -91,7 +112,7 @@ def parse(raw: dict | None) -> Config:
         default_room=str(raw.get("default_room", "Home")), read_only=bool(raw.get("read_only", False)),
         only=[str(x) for x in raw.get("only") or []], skip=[str(x) for x in raw.get("skip") or []],
         scenes={str(k): {str(t): v for t, v in acts.items()} for k, acts in scenes.items()},
-        log_level=str(raw.get("log_level", "INFO")).upper())
+        snapshots=snapshots, log_level=str(raw.get("log_level", "INFO")).upper())
     if cfg.poll == 0:
         raise ConfigError("poll: can't be 0 (some accessories only answer when asked)")
     return cfg

@@ -31,6 +31,7 @@ import aiomqtt
 from .config import Config
 from .hap import Home, Link, WriteError
 from .identity import Identity
+from .snapshots import Snapshots
 from .layout import (Accessory, Char, apply_layout, decode, empty_layout, encode, make_id, parse_accessories,
                      structure, without_values)
 
@@ -228,6 +229,8 @@ class Bridge:
         self.feed = Feed(cfg, load_layout(cfg.layout_path), self._publish, self._write, self._save)
         self.home = Home(identity, cfg, on_listing=self._on_listing, on_values=self._on_values,
                          on_reachable=self._on_reachable)
+        self.snapshots = Snapshots(cfg.snapshots, cfg.snapshot_dir, cfg.mqtt.prefix, self.home.image,
+                                   self._publish) if cfg.snapshots.enabled else None
         self._structure_timer: asyncio.TimerHandle | None = None
         self._tasks: set[asyncio.Task] = set()
         self._started: float | None = None
@@ -290,6 +293,9 @@ class Bridge:
 
     def _on_listing(self, link: Link) -> None:
         self.feed.listing(link.id, link.accessories, True)
+        if self.snapshots:
+            self.snapshots.set_cameras(link.id, link.listing)
+            self.snapshots.listing(self.feed.listed)
         self.cache[link.id] = {"name": link.name, "model": link.model, "listing": without_values(link.listing)}
         loop = asyncio.get_running_loop()
         delay = STRUCTURE_SETTLE
@@ -301,6 +307,8 @@ class Bridge:
 
     def _on_values(self, link: Link, values: dict, live: bool) -> None:
         self.feed.on_values(link.id, values, live)
+        if self.snapshots:
+            self.snapshots.on_values(link.id, values, live)
 
     def _on_reachable(self, link: Link, ok: bool) -> None:
         self.feed.reachable(link.id, ok)
@@ -334,7 +342,7 @@ class Bridge:
                             if msg.retain:
                                 continue             # a command from before we started isn't one for now
                             payload = msg.payload.decode("utf-8", "replace") if isinstance(msg.payload, (bytes, bytearray)) else str(msg.payload)
-                            task = asyncio.create_task(self.feed.command(str(msg.topic), payload))
+                            task = asyncio.create_task(self._command(str(msg.topic), payload))
                             self._tasks.add(task)
                             task.add_done_callback(self._tasks.discard)
                     except asyncio.CancelledError:
@@ -352,6 +360,11 @@ class Bridge:
                 self.connected = False
             await asyncio.sleep(5)
 
+    async def _command(self, topic: str, payload: str) -> None:
+        if self.snapshots and await self.snapshots.command(topic, payload):
+            return
+        await self.feed.command(topic, payload)
+
     async def _send(self, client: aiomqtt.Client) -> None:
         while True:
             topic, payload, retain = await self.queue.get()
@@ -361,6 +374,6 @@ class Bridge:
         await self.home.start()
         self._started = asyncio.get_running_loop().time()
         try:
-            await asyncio.gather(self._mqtt(), self.home.run())
+            await asyncio.gather(self._mqtt(), self.home.run(), *([self.snapshots.run()] if self.snapshots else []))
         finally:
             await self.home.stop()

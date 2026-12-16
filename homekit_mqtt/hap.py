@@ -339,6 +339,13 @@ class Home:
             for u in undo:
                 u()
 
+    # ------------------------------------------------------------------ a camera's still
+    async def image(self, pairing_id: str, aid: int, width: int, height: int) -> bytes:
+        link = self.links.get(pairing_id.lower())
+        if link is None or link.pairing is None or not link.connected:
+            raise WriteError("the camera isn't reachable")
+        return await asyncio.wait_for(link.pairing.image(aid, width, height), IO_TIMEOUT)
+
     # ------------------------------------------------------------------ writing
     async def write(self, pairing_id: str, aid: int, iid: int, value) -> None:
         link = self.links.get(pairing_id.lower())

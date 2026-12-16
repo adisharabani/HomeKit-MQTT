@@ -27,7 +27,12 @@ id "$SVC_USER" >/dev/null 2>&1 || \
 echo "== folders"
 sudo install -d -m 755 -o "$ME" -g "$MY_GROUP" /opt/homekit-mqtt
 sudo install -d -m 750 -o root -g "$SVC_USER" "$KEYS"
-sudo install -d -m 750 -o "$SVC_USER" -g "$SVC_USER" /var/lib/homekit-mqtt
+sudo install -d -m 755 -o "$SVC_USER" -g "$SVC_USER" /var/lib/homekit-mqtt
+# camera pictures (snapshots: in the config) are private: only the service and the group named here may look,
+# e.g. SNAPSHOT_GROUP=jarvis ./infra/install.sh  (setgid, so every picture gets that group)
+if [ -n "${SNAPSHOT_GROUP:-}" ]; then
+  sudo install -d -m 2750 -o "$SVC_USER" -g "$SNAPSHOT_GROUP" /var/lib/homekit-mqtt/snapshots
+fi
 
 echo "== python venv"
 [ -x "$VENV/bin/python" ] || as_me python3 -m venv "$VENV"

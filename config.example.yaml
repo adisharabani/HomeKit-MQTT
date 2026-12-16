@@ -33,4 +33,11 @@ default_room: Home           # for accessories no layout names yet
 #     "Kitchen/Kitchen Light/Power State": 0
 #     "Entrance/Front Door/Lock Mechanism Target State": 1
 
+# Camera pictures: a still whenever a HomeKit camera sees movement or its bell rings, kept under
+# <state>/snapshots/<Room>/<Accessory>/<day>/, and one on request (<prefix>/$snapshot/<Room>/<Accessory>/set).
+# snapshots:
+#   per_day: 300     # per camera
+#   days: 7
+#   max_mb: 3000     # the whole folder; the oldest go first
+
 log_level: INFO
