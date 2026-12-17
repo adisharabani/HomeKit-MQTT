@@ -58,6 +58,11 @@ def test_motion_saves_within_limits(tmp_path):
 
 def test_a_picture_every_few_seconds_while_it_moves(tmp_path):
     s, sent, taken = _snaps(tmp_path, every=1, burst=10)
+    real = s.take
+
+    async def fresh(*a):                               # (a different picture each time; the same one again isn't kept)
+        return await real(*a) + bytes([len(taken)])
+    s.take = fresh
 
     async def go():
         s.on_values(P, {(7, 21): True}, True)
@@ -69,6 +74,7 @@ def test_a_picture_every_few_seconds_while_it_moves(tmp_path):
         await asyncio.sleep(1.3)
         assert len(taken) == 3 and not s.moving        # it ended: no more
     asyncio.run(go())
+    assert len(os.listdir(os.path.join(tmp_path, "Home", "Doorbell Cam", time.strftime("%Y-%m-%d")))) == 3
 
     s, sent, taken = _snaps(tmp_path / "c", every=1, burst=10)
 
@@ -79,6 +85,7 @@ def test_a_picture_every_few_seconds_while_it_moves(tmp_path):
         await asyncio.sleep(2.2)
         assert len(taken) == 2
     asyncio.run(short())
+    assert len(os.listdir(os.path.join(tmp_path, "c", "Home", "Doorbell Cam", time.strftime("%Y-%m-%d")))) == 1   # the same picture twice
 
     s, sent, taken = _snaps(tmp_path / "b", every=1, burst=1)
 

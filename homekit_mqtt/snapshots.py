@@ -40,11 +40,12 @@ PRUNE_EVERY = 3600.0
 class SnapshotConfig:
     enabled: bool = False
     dir: str = ""              # default: <state>/snapshots
-    per_day: int = 2000        # saved pictures per camera per day, at most
+    per_day: int = 4000        # saved pictures per camera per day, at most
     days: int = 7              # how long they're kept
     max_mb: int = 3000         # the whole folder, at most
     min_gap: float = 3.0       # seconds between the first pictures of two alerts of one camera (movement that flickers)
-    every: float = 5.0         # while the movement goes on, another picture this often; 0 = only the first
+    every: float = 2.0         # while the movement goes on, another picture this often; 0 = only the first
+                               # (a camera that takes longer than this to answer just gives fewer)
     burst: float = 120.0       # …for this long at most (movement that never ends, a camera that never says it ended)
     width: int = 1280
     height: int = 720
@@ -73,6 +74,7 @@ class Snapshots:
         self.last: dict[str, float] = {}                     # camera → when its last picture was saved
         self.counts: dict[tuple[str, str], int] = {}         # (camera, day) → saved that day
         self.busy: set[str] = set()
+        self.same: dict[str, int] = {}                       # camera → its last saved picture (a hash): a repeat isn't kept
         self.moving: dict[str, object] = {}                  # camera → the run of pictures of its movement now (a token)
         self.total: int | None = None                        # bytes in the folder (None: not measured yet)
         self._tasks: set[asyncio.Task] = set()
@@ -181,6 +183,9 @@ class Snapshots:
         self.busy.add(camera)
         try:
             data = await self._grab(camera)
+            if not gap and self.same.get(camera) == hash(data):     # within a run: the camera sent the very same
+                return None                                         # picture again (it hadn't a newer one yet)
+            self.same[camera] = hash(data)
             name = time.strftime("%H%M%S", time.localtime(now)) + f"-{reason}.jpg"
             path = os.path.join(self._folder(camera), day, name)
             await asyncio.to_thread(self._write, path, data)
