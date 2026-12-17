@@ -1,0 +1,233 @@
+"""How much each camera picture differs from the one taken before it (a "change score", 0–100), and whether it
+shows a real change.
+
+Both pictures are made small and grey, with slow light and shadow taken out (a high-pass), and compared cell by
+cell (20 × 15 cells). A cell counts as changed when it differs clearly more than that cell usually does on this
+camera: leaves, clouds and a road flicker in every pair, so each camera's last 40 pairs teach which cells are
+restless and by how much. The score is the share of changed cells — of the cells inside the camera's zone, when
+it has one (a polygon; nothing outside it is looked at). A score of `real` or more is a real change; `real`
+follows the camera's sensitivity (1–10: threshold()).
+
+Within a run of pictures (one alert, a few seconds apart) the verdict is the score itself. The first picture of
+a run has nothing recent before it, and the picture before it may still show whoever set off the last alert, so
+it is judged against the camera's last settled scene instead: the last picture of an earlier run that ended calm
+(its last two pictures alike). So an empty scene after someone walked through is no change, a car that parked
+and stayed becomes the new settled scene, and someone standing still from the first picture on is a change. A
+settled scene older than STALE (the sun moved, night came) judges nothing: the run's own pictures decide then.
+
+Scores are worked out once, in the order the pictures were taken, and kept per camera and day:
+
+    <dir>/<Room>/<Accessory>/<YYYY-MM-DD>.scores.json     {"version", "scores": {"<HHMMSS>-<why>.jpg": [score, real]}}
+
+Scores.update() scores what is new; Scores.reset() (the zone or the sensitivity changed) scores a camera again."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import threading
+import time
+
+W, H, CW, CH = 160, 90, 20, 15
+FLOOR, TIMES, MEMORY = 10, 2.0, 40     # a cell changed: by FLOOR at least, and TIMES what it usually does (+3)
+USUAL = 0.7                            # …"usually": in most of the last pairs (people coming and going for a while are not flicker)
+RUN_GAP = 20.0                         # seconds between two pictures from which the later one starts a new run
+STALE = 1800.0                         # a settled scene older than this judges nothing
+VERSION = 3                            # of the way of scoring: another one scores everything again
+SHOT = re.compile(r"^(\d\d)(\d\d)(\d\d)-(motion|bell|request)\.jpg$")
+DAY = re.compile(r"^\d{4}-\d\d-\d\d$")
+
+
+def threshold(sensitivity: float) -> float:
+    """The score from which a picture shows a real change: 3 at sensitivity 5, 12 at 1, about 0.5 at 10."""
+    return round(3.0 * 2 ** ((5 - max(1.0, min(10.0, float(sensitivity)))) / 2), 2)
+
+
+def zone_cells(zone) -> list[bool] | None:
+    """Which cells a zone covers ([[x, y], …] corners, 0–1 of the picture): those whose middle is inside it.
+    None: no zone (fewer than 3 corners, or it covers nothing)."""
+    try:
+        pts = [(float(x), float(y)) for x, y in zone or []]
+    except (TypeError, ValueError):
+        return None
+    if len(pts) < 3:
+        return None
+    out = []
+    for r in range(CH):
+        for c in range(CW):
+            x, y, inside = (c + 0.5) / CW, (r + 0.5) / CH, False
+            for (x1, y1), (x2, y2) in zip(pts, pts[1:] + pts[:1]):
+                if (y1 > y) != (y2 > y) and x < (x2 - x1) * (y - y1) / (y2 - y1) + x1:
+                    inside = not inside
+            out.append(inside)
+    return out if any(out) else None
+
+
+def signature(file: str):
+    from PIL import Image, ImageChops, ImageFilter
+    with Image.open(file) as im:
+        im.draft("L", (W * 2, H * 2))
+        g = im.convert("L").resize((W, H), Image.BILINEAR)
+    return ImageChops.subtract(g, g.filter(ImageFilter.GaussianBlur(8)), 1, 128)
+
+
+def cells(a, b) -> bytes:
+    from PIL import Image, ImageChops
+    return ImageChops.difference(a, b).resize((CW, CH), Image.BOX).tobytes()
+
+
+class Scorer:
+    """One camera's pictures, in order."""
+
+    def __init__(self, real: float = 3.0, zone: list[bool] | None = None) -> None:
+        self.real, self.zone = real, zone
+        self.prev = None
+        self.prev_t = 0.0
+        self.calm = False                # the picture before this one was like the one before it (or like the settled scene)
+        self.ref = None                  # the settled scene
+        self.ref_t = 0.0
+        self.seen: list[bytes] = []      # the last pairs' cells: what each cell usually does
+
+    def _share(self, c: bytes) -> float:
+        if len(self.seen) >= 6:
+            k = int(len(self.seen) * USUAL)
+            usual = [sorted(s[i] for s in self.seen)[k] for i in range(len(c))]
+        else:
+            usual = [0] * len(c)
+        look = self.zone or [True] * len(c)
+        changed = sum(1 for v, u, z in zip(c, usual, look) if z and v >= max(FLOOR, TIMES * u + 3))
+        return round(100 * changed / sum(look), 1)
+
+    def score(self, file: str, t: float = 0.0) -> tuple[float | None, bool]:
+        """(score, real change) of the picture taken at `t`."""
+        try:
+            sig = signature(file)
+        except Exception:               # not a picture (cut short as it was written): it is skipped
+            return None, False
+        prev, prev_t = self.prev, self.prev_t
+        self.prev, self.prev_t = sig, t
+        if prev is None:
+            self.calm = False
+            return None, False
+        c = cells(prev, sig)
+        score = self._share(c)
+        if t - prev_t > RUN_GAP:        # a new run: the last one's end is the settled scene, if it ended calm
+            if self.calm:
+                self.ref, self.ref_t = prev, prev_t
+            fresh = self.ref is not None and t - self.ref_t <= STALE
+            real = fresh and self._share(cells(self.ref, sig)) >= self.real      # (no fresh one: not judged)
+            self.calm = fresh and not real
+        else:
+            real = score >= self.real
+            self.calm = not real
+        self.seen = (self.seen + [c])[-MEMORY:]
+        return score, real
+
+
+class Scores:
+    def __init__(self, root: str, settings=lambda camera: {}) -> None:
+        self.root, self.settings = root, settings      # settings(camera) -> {"sensitivity", "zone"}
+        self.lock = threading.Lock()
+        self.days: dict[tuple[str, str], dict] = {}     # (camera, day) -> {name: [score, real change]}
+        self.scorers: dict[str, Scorer] = {}
+        self.ok: bool | None = None                      # is Pillow here
+
+    def _file(self, camera: str, day: str) -> str:
+        return os.path.join(self.root, *camera.split("/"), day + ".scores.json")
+
+    def _day(self, camera: str, day: str) -> dict:
+        key = (camera, day)
+        if key not in self.days:
+            try:
+                with open(self._file(camera, day)) as f:
+                    d = json.load(f)
+                self.days[key] = d["scores"] if d.get("version") == VERSION else {}
+            except (OSError, ValueError, KeyError, AttributeError):
+                self.days[key] = {}
+        return self.days[key]
+
+    def _save(self, camera: str, day: str) -> None:
+        path = self._file(camera, day)
+        fd = os.open(path + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
+        with os.fdopen(fd, "w") as f:
+            json.dump({"version": VERSION, "scores": self.days[(camera, day)]}, f, separators=(",", ":"))
+        os.replace(path + ".new", path)
+
+    def _camera_days(self, camera: str) -> list[str]:
+        try:
+            folder = os.path.join(self.root, *camera.split("/"))
+            return sorted(d for d in os.listdir(folder) if DAY.match(d) and os.path.isdir(os.path.join(folder, d)))
+        except OSError:
+            return []
+
+    def _pictures(self, camera: str, day: str) -> list[str]:
+        try:
+            return sorted(n for n in os.listdir(os.path.join(self.root, *camera.split("/"), day)) if SHOT.match(n))
+        except OSError:
+            return []
+
+    @staticmethod
+    def _time(day: str, name: str) -> float:
+        return time.mktime(time.strptime(day + name[:6], "%Y-%m-%d%H%M%S"))
+
+    def _scorer(self, camera: str) -> Scorer:
+        st = self.settings(camera) or {}
+        return Scorer(threshold(st.get("sensitivity", 5)), zone_cells(st.get("zone")))
+
+    def update(self, camera: str, most: int = 100000) -> int:
+        """Score the camera's pictures that have none yet (`most` at a time); how many were scored."""
+        if self.ok is None:
+            try:
+                import PIL  # noqa: F401
+                self.ok = True
+            except ImportError:
+                self.ok = False
+        if not self.ok:
+            return 0
+        with self.lock:
+            done, folder = 0, os.path.join(self.root, *camera.split("/"))
+            days = self._camera_days(camera)
+            todo = [(d, n) for d in days for n in self._pictures(camera, d) if n not in self._day(camera, d)]
+            if not todo:
+                return 0
+            first = todo[0]
+            # (after a restart: the pictures just before teach the scorer what this camera usually does, again)
+            if camera not in self.scorers:
+                self.scorers[camera] = sc = self._scorer(camera)
+                before = [(d, n) for d in days if d <= first[0] for n in self._pictures(camera, d) if (d, n) < first]
+                for d, n in before[-(MEMORY + 1):]:
+                    sc.score(os.path.join(folder, d, n), self._time(d, n))
+            sc, dirty = self.scorers[camera], set()
+            for d, n in todo[:most]:
+                self._day(camera, d)[n] = list(sc.score(os.path.join(folder, d, n), self._time(d, n)))
+                dirty.add(d)
+                done += 1
+            for d in dirty:
+                try:
+                    self._save(camera, d)
+                except OSError:
+                    pass
+            for (c, d) in [k for k in self.days if k[0] == camera and k[1] not in days]:   # days that were dropped
+                del self.days[(c, d)]
+                try:
+                    os.remove(self._file(c, d))
+                except OSError:
+                    pass
+            return done
+
+    def verdict(self, camera: str, day: str, name: str) -> tuple[float | None, bool]:
+        with self.lock:
+            got = self._day(camera, day).get(name)
+        return (got[0], bool(got[1])) if got else (None, False)
+
+    def reset(self, camera: str) -> None:
+        """Forget the camera's scores (its zone or sensitivity changed): update() works them out again."""
+        with self.lock:
+            self.scorers.pop(camera, None)
+            for d in self._camera_days(camera):
+                self.days[(camera, d)] = {}
+                try:
+                    os.remove(self._file(camera, d))
+                except OSError:
+                    pass

@@ -122,3 +122,117 @@ def test_request_and_prune(tmp_path):
     left = sorted(os.listdir(os.path.join(cam, today)))
     assert left == ["100003-motion.jpg", "100004-motion.jpg", "100005-motion.jpg"]   # under 1 MB: the oldest went
     assert s.total < 1_000_000
+
+
+# ---------------------------------------------------------------------------- clean alerts (real pictures)
+def _scene(person=False, n=0):
+    import io
+    from PIL import Image, ImageDraw
+    im = Image.new("RGB", (640, 360), (120, 130, 140))
+    d = ImageDraw.Draw(im)
+    d.rectangle((40, 200, 300, 340), fill=(60, 60, 60))
+    if person:
+        d.rectangle((400, 80, 520, 340), fill=(20, 20, 20))
+    out = io.BytesIO()
+    im.save(out, "JPEG")
+    return out.getvalue() + bytes([n % 256])          # (never the very same bytes twice: that one isn't kept)
+
+
+def _clean_snaps(tmp_path, scenes, **settings):
+    s, sent, taken = _snaps(tmp_path, every=1, burst=20, min_gap=0)
+
+    async def take(*a):
+        taken.append(a)
+        return bytearray(_scene(scenes[min(len(taken), len(scenes)) - 1], len(taken)))
+    s.take = take
+    said = []
+    s.motion_out = lambda link, aid, iid, v: said.append(v)
+    s.set_settings("Home/Doorbell Cam", settings)
+    said.clear()                                          # (switching the cleaning on says the clean state once)
+    return s, said, taken
+
+
+def test_ring_pictures_go_on_until_it_is_quiet_and_the_clean_alert_follows_them(tmp_path, monkeypatch):
+    from homekit_mqtt import snapshots
+    monkeypatch.setattr(snapshots, "RING_MIN", 3.0)
+    monkeypatch.setattr(snapshots, "RING_WINDOW", 12.0)
+    #        0      1     2     3      4      5      6       (seconds; someone is there from 1 to 3)
+    scenes = [False, True, True, False, False, False, False, False]
+    s, said, taken = _clean_snaps(tmp_path, scenes, kind="ring", clean=True)
+    cam = "Home/Doorbell Cam"
+
+    async def go():
+        assert s.on_values(P, {(7, 21): True}, True) == {(7, 21): False}     # published: the clean alert, not the sensor's
+        await asyncio.sleep(1.5)
+        s.on_values(P, {(7, 21): False}, True)                                # the sensor says "ended": the run goes on
+        await asyncio.sleep(6.5)
+        assert cam not in s.moving
+    asyncio.run(go())
+    assert len(taken) == 7 and said == [True, False]      # quiet after 3 calm pictures (4, 5, 6); on at 1, off after 3
+    alerts = s.alerts[(cam, time.strftime("%Y-%m-%d"))]
+    assert alerts["raw"][0][1] in (1, 2) and len(alerts["clean"]) == 1 and 2 <= alerts["clean"][0][1] <= 4
+    assert alerts["clean"][0][0] - alerts["raw"][0][0] in (1, 2)
+    assert os.path.exists(os.path.join(tmp_path, "Home", "Doorbell Cam", time.strftime("%Y-%m-%d") + ".scores.json"))
+
+
+def test_apple_alert_needs_a_few_seconds_or_a_real_change(tmp_path):
+    cam = "Home/Doorbell Cam"
+    s, said, taken = _clean_snaps(tmp_path, [False], clean=True, min_seconds=1.5)
+
+    async def flick():                                    # on for a moment, nothing in the pictures: no alert
+        s.on_values(P, {(7, 21): True}, True)
+        await asyncio.sleep(0.4)
+        s.on_values(P, {(7, 21): False}, True)
+        await asyncio.sleep(2.2)
+    asyncio.run(flick())
+    assert said == [] and len(taken) == 2
+
+    async def stays():                                    # on for 2.5 s: an alert from 1.5 s on, until it ends
+        s.on_values(P, {(7, 21): True}, True)
+        await asyncio.sleep(1.7)
+        assert said == [True]
+        s.on_values(P, {(7, 21): False}, True)
+        await asyncio.sleep(1.6)
+    asyncio.run(stays())
+    assert said == [True, False] and cam not in s.clean_since
+
+    s, said, taken = _clean_snaps(tmp_path / "b", [False, True, False], clean=True, min_seconds=30)
+
+    async def someone():                                  # short, but the second picture shows someone: an alert
+        s.on_values(P, {(7, 21): True}, True)
+        await asyncio.sleep(0.4)
+        s.on_values(P, {(7, 21): False}, True)
+        await asyncio.sleep(2.4)
+    asyncio.run(someone())
+    assert said == [True, False]
+    s.set_settings(cam, {"clean": False})                 # cleaning off: the sensor's own again
+    assert s.on_values(P, {(7, 21): True}, False) == {(7, 21): True} and not s.settings(cam)["clean"]
+
+
+def test_settings_and_zone(tmp_path):
+    import pytest
+    from homekit_mqtt import camscore
+    s, sent, _ = _snaps(tmp_path)
+    cam = "Home/Doorbell Cam"
+
+    async def go():
+        assert await s.command(f"pikit/$snapshot/{cam}/settings/set", json.dumps({"kind": "ring", "sensitivity": 8, "zone": [[0, 0], [0.5, 0], [0.5, 1], [0, 1]]}))
+        assert await s.command(f"pikit/$snapshot/{cam}/settings/set", json.dumps({"kind": "sony"}))
+    asyncio.run(go())
+    assert json.loads(sent[0][1])["settings"]["kind"] == "ring" and json.loads(sent[1][1])["ok"] is False
+    assert json.load(open(os.path.join(tmp_path, "settings.json")))[cam]["sensitivity"] == 8
+    with pytest.raises(ValueError):
+        s.set_settings(cam, {"zone": [[0, 0], [2, 2], [1, 1]]})
+    zone = camscore.zone_cells(s.settings(cam)["zone"])
+    assert sum(zone) == camscore.CW * camscore.CH // 2 and zone[0] and not zone[camscore.CW - 1]
+    assert camscore.threshold(5) == 3.0 and camscore.threshold(1) > camscore.threshold(10)
+    import io
+    f1, f2 = str(tmp_path / "a.jpg"), str(tmp_path / "b.jpg")
+    open(f1, "wb").write(_scene(False))
+    open(f2, "wb").write(_scene(True))                    # someone on the right: outside the zone (the left half)
+    sc = camscore.Scorer(3.0, zone)
+    sc.score(f1, 0)
+    assert sc.score(f2, 2) == (0.0, False) and camscore.Scorer().score(f1, 0) == (None, False)
+    whole = camscore.Scorer()
+    whole.score(f1, 0)
+    assert whole.score(f2, 2)[1] is True

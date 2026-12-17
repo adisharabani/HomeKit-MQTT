@@ -12,6 +12,23 @@ A camera is an accessory with a Camera RTP Stream Management service; HAP gives 
     <prefix>$snapshot/<Room>/<Accessory>/set   (payload: any request id)  takes one now (…-request.jpg), then
     <prefix>$snapshot/<Room>/<Accessory>       {"ok", "file", "time", "reason", "id"}   (also after each saved one)
 
+Every picture gets a change score and a verdict, "does it show a real change?" (camscore.py), and from those each
+camera gets clean motion alerts next to the raw ones its own motion sensor gives:
+
+    a Ring camera ("kind": "ring")    says "movement" for a fixed 30 s and then nothing for about a minute, whatever
+        happens. So its pictures go on for RING_WINDOW seconds, or until the scene is quiet again (QUIET pictures
+        in a row with no real change, RING_MIN seconds at least); its clean alert runs from the first picture
+        with a real change to the last one. No real change: no clean alert.
+    an Apple camera ("kind": "apple") its clean alert starts once its sensor has said "movement" for `min_seconds`
+        or a picture shows a real change, and ends with the sensor's.
+
+    <dir>/<Room>/<Accessory>/<YYYY-MM-DD>.alerts.json     {"raw": [[start, seconds], …], "clean": [[start, seconds], …]}
+    <dir>/settings.json                                   per camera: {"clean", "kind", "sensitivity", "min_seconds", "zone"}
+    <prefix>$snapshot/<Room>/<Accessory>/settings/set     (payload: JSON, the settings to change), then
+    <prefix>$snapshot/<Room>/<Accessory>/settings         {"ok", "settings"}
+
+With "clean" on, the camera's Motion Detected on MQTT is the clean alert instead of the sensor's own (on_values).
+
 The whole folder never grows past `max_mb`: the oldest pictures go first. Files are 640 and folders 750; make
 `dir` setgid with the group that may look (the service's own state folder holds nothing else worth reading).
 """
@@ -27,6 +44,7 @@ import time
 from dataclasses import dataclass
 from typing import Awaitable, Callable
 
+from .camscore import Scores
 from .layout import Accessory
 
 log = logging.getLogger("homekit_mqtt.snapshots")
@@ -34,6 +52,8 @@ log = logging.getLogger("homekit_mqtt.snapshots")
 CAMERA_STREAM = "110"      # Camera RTP Stream Management: what makes an accessory a camera
 MOTION, BELL = "22", "73"  # Motion Detected, Programmable Switch Event
 PRUNE_EVERY = 3600.0
+RING_WINDOW, RING_MIN, QUIET = 65.0, 10.0, 3
+SETTINGS = {"clean": False, "kind": "apple", "sensitivity": 5, "min_seconds": 3.0, "zone": []}
 
 
 @dataclass
@@ -76,6 +96,14 @@ class Snapshots:
         self.busy: set[str] = set()
         self.same: dict[str, int] = {}                       # camera → its last saved picture (a hash): a repeat isn't kept
         self.moving: dict[str, object] = {}                  # camera → the run of pictures of its movement now (a token)
+        self.motion_out: Callable[[str, int, int, object], None] | None = None   # a camera's Motion Detected, to publish
+        self.motion_key: dict[str, tuple[str, int, int]] = {}                     # camera → its Motion Detected
+        self.raw: dict[str, bool] = {}                       # camera → what its own sensor says now
+        self.raw_since: dict[str, float] = {}                # camera → when its raw alert of now started
+        self.clean_since: dict[str, float] = {}              # camera → when its clean alert of now started
+        self.alerts: dict[tuple[str, str], dict] = {}        # (camera, day) → {"raw": [...], "clean": [...]}
+        self.all_settings: dict[str, dict] = self._load_settings()
+        self.scores = Scores(root, self.settings)
         self.total: int | None = None                        # bytes in the folder (None: not measured yet)
         self._tasks: set[asyncio.Task] = set()
 
@@ -84,7 +112,7 @@ class Snapshots:
         self.aids[link_id] = camera_aids(listing)
 
     def listing(self, listed: dict[str, list[Accessory]]) -> None:
-        cameras, triggers = {}, {}
+        cameras, triggers, motion = {}, {}, {}
         for link_id, accessories in listed.items():
             for a in accessories:
                 if a.aid not in self.aids.get(link_id, ()):
@@ -93,29 +121,51 @@ class Snapshots:
                 for c in a.chars:
                     if c.short in (MOTION, BELL):
                         triggers[(link_id, c.aid, c.iid)] = "motion" if c.short == MOTION else "bell"
+                        if c.short == MOTION:
+                            motion.setdefault(a.path, (link_id, c.aid, c.iid))
         for camera in set(cameras) - set(self.cameras):     # a folder each, so a reader knows the cameras by name
             try:
                 os.makedirs(self._folder(camera), mode=0o750, exist_ok=True)
             except OSError:
                 pass
-        self.cameras, self.triggers = cameras, triggers
+        self.cameras, self.triggers, self.motion_key = cameras, triggers, motion
         self.by_aid = {v: k for k, v in cameras.items()}
 
-    def on_values(self, link_id: str, values: dict[tuple[int, int], object], live: bool) -> None:
-        if not live:
-            return
+    def on_values(self, link_id: str, values: dict[tuple[int, int], object], live: bool) -> dict:
+        """What the accessories say. Returns what to publish: the same, but for a camera whose alerts are
+        cleaned, its clean alert in place of its sensor's own."""
+        out = values
         for (aid, iid), value in values.items():
             reason = self.triggers.get((link_id, aid, iid))
             camera = self.by_aid.get((link_id, aid))
             if reason is None or value is None or not camera:
                 continue
             if reason == "bell":
-                self._spawn(self.save(camera, reason))
-            elif not value:
-                self.moving.pop(camera, None)           # movement ended: so does its run of pictures
+                if live:
+                    self._spawn(self.save(camera, reason))
+                continue
+            if self.settings(camera)["clean"]:
+                if out is values:
+                    out = dict(values)
+                out[(aid, iid)] = camera in self.clean_since
+            on = bool(value)
+            self.raw[camera] = on
+            if not live:
+                continue
+            now = time.time()
+            if on and camera not in self.raw_since:
+                self.raw_since[camera] = now
+                self._alert(camera, "raw", now, None)
+            elif not on and camera in self.raw_since:
+                start = self.raw_since.pop(camera)
+                self._alert(camera, "raw", start, max(0, round(now - start)))
+            if not on:
+                if self.settings(camera)["kind"] != "ring":
+                    self.moving.pop(camera, None)       # movement ended: so does its run of pictures
             elif camera not in self.moving:             # (said again while it goes on: the same run)
                 self.moving[camera] = token = object()
                 self._spawn(self._motion(camera, token))
+        return out
 
     def _spawn(self, coro) -> None:
         task = asyncio.get_running_loop().create_task(coro)
@@ -123,22 +173,140 @@ class Snapshots:
         task.add_done_callback(self._tasks.discard)
 
     async def _motion(self, camera: str, token: object) -> None:
-        """A picture as the movement starts, one `every` seconds later, then one every `every` seconds until it ends
-        (or `burst` is up)."""
-        loop = asyncio.get_running_loop()
-        start = loop.time()
+        """The run of pictures of one movement: one as it starts, one `every` seconds later, then one every
+        `every` seconds until it ends (or `burst` is up) — for a Ring camera until the scene is quiet again
+        (or RING_WINDOW is up), whatever its sensor says. The pictures' verdicts make the clean alert."""
+        loop, st = asyncio.get_running_loop(), self.settings(camera)
+        ring, every = st["kind"] == "ring", self.cfg.every
+        limit = RING_WINDOW if ring else self.cfg.burst
+        start, began, k, calm, last_real = loop.time(), time.time(), 0, 0, None
+        hold = None if ring else loop.call_later(st["min_seconds"], self._held, camera, token, began)
         try:
-            await self.save(camera, "motion")
-            n = 1
-            while self.cfg.every > 0 and n * self.cfg.every <= self.cfg.burst:
-                await asyncio.sleep(max(0.0, start + n * self.cfg.every - loop.time()))
-                if n > 1 and self.moving.get(camera) is not token:     # (the second is always taken: a camera may say
-                    return                                             # "ended" after 2 s while someone is still walking up)
-                await self.save(camera, "motion", gap=False)
-                n = max(n + 1, int((loop.time() - start) / self.cfg.every) + 1)   # a slow camera: skip, don't bunch up
+            while True:
+                if k:
+                    await asyncio.sleep(max(0.0, start + k * every - loop.time()))
+                    if not ring and k > 1 and self.moving.get(camera) is not token:   # (the second is always taken:
+                        break                           # a camera may say "ended" after 2 s while someone is still walking up)
+                at = time.time()
+                path = await self.save(camera, "motion", gap=not k)
+                if path and await self._real(camera, path):
+                    calm, last_real = 0, at
+                    self._clean(camera, True, at)
+                elif path:
+                    calm += 1
+                if every <= 0:
+                    break
+                elapsed = loop.time() - start
+                if ring and calm >= QUIET and elapsed >= RING_MIN:
+                    break
+                k = max(k + 1, int(elapsed / every) + 1)    # a slow camera: skip, don't bunch up
+                if k * every > limit:
+                    break
         finally:
-            if self.moving.get(camera) is token:        # the burst is up: movement said again starts a new run
+            if hold:
+                hold.cancel()
+            if self.moving.get(camera) is token:        # the run is over: movement said again starts a new one
                 del self.moving[camera]
+            self._clean(camera, False, last_real + every if ring and last_real else time.time())
+
+    def _held(self, camera: str, token: object, began: float) -> None:
+        """An Apple camera's sensor has said "movement" for min_seconds: that is an alert."""
+        if self.moving.get(camera) is token and self.raw.get(camera):
+            self._clean(camera, True, began)
+
+    async def _real(self, camera: str, path: str) -> bool:
+        try:
+            await asyncio.to_thread(self.scores.update, camera)
+            day, name = path.split(os.sep)[-2:]
+            return self.scores.verdict(camera, day, name)[1]
+        except Exception:
+            log.exception("%s: scoring failed", camera)
+            return False
+
+    def _clean(self, camera: str, on: bool, t: float) -> None:
+        """The camera's clean alert starts or ends: noted, and published when its alerts are cleaned."""
+        if on == (camera in self.clean_since):
+            return
+        if on:
+            self.clean_since[camera] = t
+            self._alert(camera, "clean", t, None)
+        else:
+            start = self.clean_since.pop(camera)
+            self._alert(camera, "clean", start, max(0, round(t - start)))
+        self._say(camera)
+
+    def _say(self, camera: str) -> None:
+        key = self.motion_key.get(camera)
+        if key and self.motion_out:
+            clean = self.settings(camera)["clean"]
+            self.motion_out(*key, camera in self.clean_since if clean else self.raw.get(camera, False))
+
+    # ------------------------------------------------------------------ alerts and settings
+    def _alert_file(self, camera: str, day: str) -> str:
+        return os.path.join(self._folder(camera), day + ".alerts.json")
+
+    def _alert(self, camera: str, kind: str, start: float, seconds: int | None) -> None:
+        day, key = _day(start), (camera, _day(start))
+        if key not in self.alerts:
+            for old in [k for k in self.alerts if k[1] != day]:
+                del self.alerts[old]
+            try:
+                with open(self._alert_file(camera, day)) as f:
+                    self.alerts[key] = json.load(f)
+            except (OSError, ValueError):
+                self.alerts[key] = {}
+        rows = self.alerts[key].setdefault(kind, [])
+        if seconds is not None and rows and rows[-1] == [int(start), None]:
+            rows[-1][1] = seconds
+        else:
+            rows.append([int(start), seconds])
+        try:
+            self._write(self._alert_file(camera, day), json.dumps(self.alerts[key], separators=(",", ":")).encode())
+        except OSError as e:
+            log.warning("%s: couldn't note the alert (%s)", camera, e)
+
+    def _load_settings(self) -> dict:
+        try:
+            with open(os.path.join(self.root, "settings.json")) as f:
+                d = json.load(f)
+            return d if isinstance(d, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def settings(self, camera: str) -> dict:
+        return {**SETTINGS, **(self.all_settings.get(camera) or {})}
+
+    def set_settings(self, camera: str, new: dict) -> dict:
+        """Change some of a camera's settings (ValueError: one isn't right). Another zone or sensitivity: its
+        pictures are scored again."""
+        st = self.settings(camera)
+        if not isinstance(new, dict) or set(new) - set(SETTINGS):
+            raise ValueError("settings: " + ", ".join(SETTINGS))
+        if "clean" in new:
+            st["clean"] = bool(new["clean"])
+        if "kind" in new:
+            if new["kind"] not in ("ring", "apple"):
+                raise ValueError("kind: ring or apple")
+            st["kind"] = new["kind"]
+        for k, lo, hi in (("sensitivity", 1, 10), ("min_seconds", 0, 60)):
+            if k in new:
+                v = float(new[k])
+                if not lo <= v <= hi:
+                    raise ValueError(f"{k}: {lo} to {hi}")
+                st[k] = v
+        if "zone" in new:
+            zone = [[round(float(x), 4), round(float(y), 4)] for x, y in new["zone"] or []]
+            if len(zone) > 40 or any(not (0 <= v <= 1) for p in zone for v in p) or len(zone) in (1, 2):
+                raise ValueError("zone: 3 to 40 corners, each [x, y] from 0 to 1 (or none)")
+            st["zone"] = zone
+        old = self.settings(camera)
+        self.all_settings[camera] = st
+        self._write(os.path.join(self.root, "settings.json"), json.dumps(self.all_settings, indent=1).encode())
+        if (old["zone"], old["sensitivity"]) != (st["zone"], st["sensitivity"]):
+            self.scores.reset(camera)
+        if old["clean"] != st["clean"]:
+            self._say(camera)
+        return st
 
     # ------------------------------------------------------------------ taking and keeping
     def _folder(self, camera: str) -> str:
@@ -210,6 +378,17 @@ class Snapshots:
         head = self.prefix + "$snapshot/"
         if not topic.startswith(head) or not topic.endswith("/set"):
             return False
+        if topic.endswith("/settings/set"):
+            camera = topic[len(head):-len("/settings/set")]
+            try:
+                if camera not in self.cameras:
+                    raise ValueError("no such camera")
+                answer = {"ok": True, "settings": await asyncio.to_thread(self.set_settings, camera, json.loads(payload))}
+                log.info("%s: settings %s", camera, {k: v for k, v in answer["settings"].items() if k != "zone"})
+            except (ValueError, TypeError, OSError) as e:
+                answer = {"ok": False, "error": str(e) or type(e).__name__}
+            self.publish(f"{head}{camera}/settings", json.dumps(answer), False)
+            return True
         camera = topic[len(head):-len("/set")]
         answer = {"ok": False, "id": payload[:64], "reason": "request"}
         if camera not in self.cameras:
@@ -253,6 +432,12 @@ class Snapshots:
                     total += size
             else:
                 for n in names:
+                    if n.endswith(".alerts.json") and n[:10] < oldest and len(n) == 22:
+                        try:
+                            os.remove(os.path.join(folder, n))
+                        except OSError:
+                            pass
+                        continue
                     try:
                         total += os.path.getsize(os.path.join(folder, n))
                     except OSError:
@@ -272,11 +457,23 @@ class Snapshots:
             log.info("pictures: over %d MB, dropped the oldest", self.cfg.max_mb)
         self.total = total
 
+    async def _score(self) -> None:
+        """Pictures with no score yet (those from before, or after a zone changed), a few at a time."""
+        while True:
+            for camera in list(self.cameras):
+                try:
+                    while await asyncio.to_thread(self.scores.update, camera, 40) == 40:
+                        await asyncio.sleep(0.3)
+                except Exception:
+                    log.exception("%s: scoring failed", camera)
+            await asyncio.sleep(10)
+
     async def run(self) -> None:
         try:
             os.makedirs(self.root, mode=0o750, exist_ok=True)
         except OSError as e:
             log.warning("pictures: can't use %s (%s)", self.root, e)
+        self._spawn(self._score())
         while True:
             try:
                 await asyncio.to_thread(self.prune)

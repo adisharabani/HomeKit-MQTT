@@ -231,6 +231,8 @@ class Bridge:
                          on_reachable=self._on_reachable)
         self.snapshots = Snapshots(cfg.snapshots, cfg.snapshot_dir, cfg.mqtt.prefix, self.home.image,
                                    self._publish) if cfg.snapshots.enabled else None
+        if self.snapshots:
+            self.snapshots.motion_out = lambda link_id, aid, iid, v: self.feed.on_values(link_id, {(aid, iid): v}, True)
         self._structure_timer: asyncio.TimerHandle | None = None
         self._tasks: set[asyncio.Task] = set()
         self._started: float | None = None
@@ -306,9 +308,9 @@ class Bridge:
         self._structure_timer = loop.call_later(delay, self._settled)
 
     def _on_values(self, link: Link, values: dict, live: bool) -> None:
+        if self.snapshots:       # (a camera's motion may be published as its clean alert instead: snapshots.py)
+            values = self.snapshots.on_values(link.id, values, live)
         self.feed.on_values(link.id, values, live)
-        if self.snapshots:
-            self.snapshots.on_values(link.id, values, live)
 
     def _on_reachable(self, link: Link, ok: bool) -> None:
         self.feed.reachable(link.id, ok)

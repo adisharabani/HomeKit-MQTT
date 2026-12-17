@@ -1,3 +1,4 @@
 aiohomekit>=4.0.1
 aiomqtt>=2
 PyYAML>=6
+pillow>=10
