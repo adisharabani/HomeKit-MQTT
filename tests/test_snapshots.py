@@ -1,4 +1,5 @@
 import asyncio
+import io
 import json
 import os
 import time
@@ -307,3 +308,34 @@ def test_ring_takes_another_picture_right_after_its_first_full_size_one(tmp_path
     assert len(taken) == 4 and len(pics) == 4                  # 0 s, 1 s + the extra one, 2 s; no name overwritten
     assert 0.4 <= times[2] - times[1] <= 0.7                   # the extra one: right after the first full-size one
     assert times[3] - times[2] >= 0.3                          # and only that once
+
+
+def _streaked(tmp_path, name, from_row=None, night=False):
+    """A picture like a camera's, streaked from `from_row` down (each row a copy of that one), as a broken frame is."""
+    from PIL import Image
+    im = Image.open(io.BytesIO(_scene(True, 1))).convert("RGB").resize((1280, 720)) if not night else \
+        Image.new("RGB", (1280, 720), (20, 22, 30))
+    if from_row is not None:
+        row = im.crop((0, from_row, 1280, from_row + 1))
+        for y in range(from_row, 720):
+            im.paste(row, (0, y))
+    path = os.path.join(tmp_path, name)
+    im.save(path, "JPEG")
+    return path
+
+
+def test_broken_pictures_are_told_apart(tmp_path):
+    from homekit_mqtt.camscore import broken
+    assert broken(_streaked(tmp_path, "a.jpg", 400))              # streaks from the middle down
+    assert broken(_streaked(tmp_path, "b.jpg", 680))              # only a thin band at the bottom
+    assert not broken(_streaked(tmp_path, "c.jpg"))               # a whole picture
+    assert not broken(_streaked(tmp_path, "d.jpg", 400, night=True))   # an even, dark floor at night
+
+
+def test_a_broken_picture_is_not_scored_and_the_next_is_compared_with_the_one_before(tmp_path):
+    from homekit_mqtt.camscore import Scorer
+    sc = Scorer()
+    sc.score(_streaked(tmp_path, "1.jpg"), 0.0)
+    assert sc.score(_streaked(tmp_path, "2.jpg", 400), 2.0) == (None, False)
+    score, real = sc.score(_streaked(tmp_path, "3.jpg"), 4.0)
+    assert score == 0 and not real                                # like 1, not "changed" against the broken 2

@@ -15,6 +15,8 @@ it is judged against the camera's last settled scene instead: the last picture o
 and stayed becomes the new settled scene, and someone standing still from the first picture on is a change. A
 settled scene older than STALE (the sun moved, night came) judges nothing: the run's own pictures decide then.
 
+A broken picture (broken()) is left out: no score, no verdict, and the next one is compared with the one before it.
+
 Scores are worked out once, in the order the pictures were taken, and kept per camera and day:
 
     <dir>/<Room>/<Accessory>/<YYYY-MM-DD>.scores.json     {"version", "scores": {"<HHMMSS>-<why>.jpg": [score, real]}}
@@ -34,7 +36,8 @@ FLOOR, TIMES, MEMORY = 10, 2.0, 40     # a cell changed: by FLOOR at least, and 
 USUAL = 0.7                            # …"usually": in most of the last pairs (people coming and going for a while are not flicker)
 RUN_GAP = 20.0                         # seconds between two pictures from which the later one starts a new run
 STALE = 1800.0                         # a settled scene older than this judges nothing
-VERSION = 3                            # of the way of scoring: another one scores everything again
+VERSION = 4                            # of the way of scoring: another one scores everything again
+BROKEN_ROWS, BROKEN_SAME, BROKEN_ACROSS = 0.025, 1.0, 2.0   # broken(): see there
 SHOT = re.compile(r"^(\d\d)(\d\d)(\d\d)-(motion|bell|request)\.jpg$")
 DAY = re.compile(r"^\d{4}-\d\d-\d\d$")
 
@@ -72,6 +75,32 @@ def signature(file: str):
     return ImageChops.subtract(g, g.filter(ImageFilter.GaussianBlur(8)), 1, 128)
 
 
+def broken(file: str) -> bool:
+    """A picture whose lower part is vertical streaks: the camera sent an incomplete frame (a Ring camera's first
+    full-size one often is) and the decoder stretched the last row it had down to the bottom. Seen as: at least
+    BROKEN_ROWS of the height at the bottom where each row is (almost) the one above it (by less than BROKEN_SAME
+    on average), while the bottom row itself changes across (BROKEN_ACROSS or more on average; a dark, even floor
+    at night does not)."""
+    from PIL import Image
+    with Image.open(file) as im:
+        im.draft("L", (max(1, im.size[0] // 8), max(1, im.size[1] // 8)))
+        g = im.convert("L")
+    w, h = g.size
+    if w < 2 or h < 10:
+        return False
+    b = g.tobytes()
+    rows = [b[y * w:(y + 1) * w] for y in range(h)]
+    same = 0
+    for y in range(h - 1, 0, -1):
+        if sum(abs(p - q) for p, q in zip(rows[y], rows[y - 1])) / w >= BROKEN_SAME:
+            break
+        same += 1
+    if same < max(3, BROKEN_ROWS * h):
+        return False
+    last = rows[-1]
+    return sum(abs(last[x] - last[x + 1]) for x in range(w - 1)) / (w - 1) >= BROKEN_ACROSS
+
+
 def cells(a, b) -> bytes:
     from PIL import Image, ImageChops
     return ImageChops.difference(a, b).resize((CW, CH), Image.BOX).tobytes()
@@ -102,6 +131,8 @@ class Scorer:
     def score(self, file: str, t: float = 0.0) -> tuple[float | None, bool]:
         """(score, real change) of the picture taken at `t`."""
         try:
+            if broken(file):            # streaks: it is skipped, like one that isn't a picture
+                return None, False
             sig = signature(file)
         except Exception:               # not a picture (cut short as it was written): it is skipped
             return None, False

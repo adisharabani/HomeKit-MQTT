@@ -205,10 +205,11 @@ class Snapshots:
                     await asyncio.sleep(EXTRA_AFTER)                    # (an incomplete first frame of the stream):
                     shots.append((time.time(), await self.save(camera, "motion", gap=False)))   # another, right after
                 for at, path in shots:
-                    if path and await self._real(camera, path):
+                    real = await self._real(camera, path) if path else None
+                    if real:
                         calm, last_real = 0, at
                         self._clean(camera, True, at)
-                    elif path:
+                    elif real is not None:      # (None: not judged, e.g. a broken picture: neither change nor calm)
                         calm += 1
                 if every <= 0:
                     break
@@ -230,11 +231,13 @@ class Snapshots:
         if self.moving.get(camera) is token and self.raw.get(camera):
             self._clean(camera, True, began)
 
-    async def _real(self, camera: str, path: str) -> bool:
+    async def _real(self, camera: str, path: str) -> bool | None:
+        """Does the picture show a real change? None: it wasn't judged (broken, not a picture, nothing before it)."""
         try:
             await asyncio.to_thread(self.scores.update, camera)
             day, name = path.split(os.sep)[-2:]
-            return self.scores.verdict(camera, day, name)[1]
+            score, real = self.scores.verdict(camera, day, name)
+            return None if score is None else real
         except Exception:
             log.exception("%s: scoring failed", camera)
             return False
