@@ -183,9 +183,10 @@ class Snapshots:
         self.busy.add(camera)
         try:
             data = await self._grab(camera)
-            if not gap and self.same.get(camera) == hash(data):     # within a run: the camera sent the very same
+            mark = hash(bytes(data))                                # (a camera answers with a bytearray)
+            if not gap and self.same.get(camera) == mark:           # within a run: the camera sent the very same
                 return None                                         # picture again (it hadn't a newer one yet)
-            self.same[camera] = hash(data)
+            self.same[camera] = mark
             name = time.strftime("%H%M%S", time.localtime(now)) + f"-{reason}.jpg"
             path = os.path.join(self._folder(camera), day, name)
             await asyncio.to_thread(self._write, path, data)

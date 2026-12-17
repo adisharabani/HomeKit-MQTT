@@ -61,7 +61,7 @@ def test_a_picture_every_few_seconds_while_it_moves(tmp_path):
     real = s.take
 
     async def fresh(*a):                               # (a different picture each time; the same one again isn't kept)
-        return await real(*a) + bytes([len(taken)])
+        return bytearray(await real(*a) + bytes([len(taken)]))     # (as the real cameras answer)
     s.take = fresh
 
     async def go():
