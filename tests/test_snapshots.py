@@ -274,3 +274,36 @@ def test_first_picture_of_an_alert_is_judged_against_the_settled_scene(tmp_path)
     t += 3600                                                     # much later the settled scene judges nothing
     assert run(empty, empty) == [False, False]
     assert run(empty, empty) == [False, False]
+
+
+def test_ring_takes_another_picture_right_after_its_first_full_size_one(tmp_path, monkeypatch):
+    import io
+    from PIL import Image
+    from homekit_mqtt import snapshots
+    monkeypatch.setattr(snapshots, "RING_MIN", 1.0)
+    monkeypatch.setattr(snapshots, "RING_WINDOW", 2.5)
+    monkeypatch.setattr(snapshots, "QUIET", 10)
+    s, sent, taken = _snaps(tmp_path, every=1, burst=20, min_gap=0)
+    s.set_settings("Home/Doorbell Cam", {"kind": "ring"})
+
+    def jpeg(w, n):
+        out = io.BytesIO()
+        Image.new("RGB", (w, w * 9 // 16), (n * 20 % 256, 100, 100)).save(out, "JPEG")
+        return out.getvalue()
+    times = []
+
+    async def take(*a):
+        taken.append(a)
+        times.append(time.monotonic())
+        return jpeg(640 if len(taken) == 1 else 1280, len(taken))      # the small cloud still first
+    s.take = take
+
+    async def go():
+        s.on_values(P, {(7, 21): True}, True)
+        await asyncio.sleep(3.5)
+    asyncio.run(go())
+    day = os.path.join(tmp_path, "Home", "Doorbell Cam", time.strftime("%Y-%m-%d"))
+    pics = [f for f in os.listdir(day) if f.endswith(".jpg")]
+    assert len(taken) == 4 and len(pics) == 4                  # 0 s, 1 s + the extra one, 2 s; no name overwritten
+    assert 0.4 <= times[2] - times[1] <= 0.7                   # the extra one: right after the first full-size one
+    assert times[3] - times[2] >= 0.3                          # and only that once

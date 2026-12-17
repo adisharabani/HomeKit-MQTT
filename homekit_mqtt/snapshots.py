@@ -53,6 +53,8 @@ CAMERA_STREAM = "110"      # Camera RTP Stream Management: what makes an accesso
 MOTION, BELL = "22", "73"  # Motion Detected, Programmable Switch Event
 PRUNE_EVERY = 3600.0
 RING_WINDOW, RING_MIN, QUIET = 65.0, 10.0, 3
+EXTRA_AFTER = 0.5        # seconds: a Ring run takes one more picture this soon after its first full-size one (0 = not)
+SMALL = 640              # …full-size = wider than this (a Ring camera first answers with its small cloud still)
 SETTINGS = {"clean": False, "kind": "apple", "sensitivity": 5, "min_seconds": 3.0, "zone": []}
 
 
@@ -69,6 +71,16 @@ class SnapshotConfig:
     burst: float = 120.0       # …for this long at most (movement that never ends, a camera that never says it ended)
     width: int = 1280
     height: int = 720
+
+
+def _width(path: str) -> int:
+    """A saved picture's width (0 when it can't be read)."""
+    try:
+        from PIL import Image
+        with Image.open(path) as im:
+            return im.size[0]
+    except Exception:
+        return 0
 
 
 def _day(t: float) -> str:
@@ -179,7 +191,7 @@ class Snapshots:
         loop, st = asyncio.get_running_loop(), self.settings(camera)
         ring, every = st["kind"] == "ring", self.cfg.every
         limit = RING_WINDOW if ring else self.cfg.burst
-        start, began, k, calm, last_real = loop.time(), time.time(), 0, 0, None
+        start, began, k, calm, last_real, extra = loop.time(), time.time(), 0, 0, None, False
         hold = None if ring else loop.call_later(st["min_seconds"], self._held, camera, token, began)
         try:
             while True:
@@ -187,13 +199,17 @@ class Snapshots:
                     await asyncio.sleep(max(0.0, start + k * every - loop.time()))
                     if not ring and k > 1 and self.moving.get(camera) is not token:   # (the second is always taken:
                         break                           # a camera may say "ended" after 2 s while someone is still walking up)
-                at = time.time()
-                path = await self.save(camera, "motion", gap=not k)
-                if path and await self._real(camera, path):
-                    calm, last_real = 0, at
-                    self._clean(camera, True, at)
-                elif path:
-                    calm += 1
+                shots = [(time.time(), await self.save(camera, "motion", gap=not k))]
+                if ring and EXTRA_AFTER and not extra and shots[0][1] and _width(shots[0][1]) > SMALL:
+                    extra = True            # the first full-size picture of a Ring run often comes out half broken
+                    await asyncio.sleep(EXTRA_AFTER)                    # (an incomplete first frame of the stream):
+                    shots.append((time.time(), await self.save(camera, "motion", gap=False)))   # another, right after
+                for at, path in shots:
+                    if path and await self._real(camera, path):
+                        calm, last_real = 0, at
+                        self._clean(camera, True, at)
+                    elif path:
+                        calm += 1
                 if every <= 0:
                     break
                 elapsed = loop.time() - start
@@ -355,8 +371,11 @@ class Snapshots:
             if not gap and self.same.get(camera) == mark:           # within a run: the camera sent the very same
                 return None                                         # picture again (it hadn't a newer one yet)
             self.same[camera] = mark
-            name = time.strftime("%H%M%S", time.localtime(now)) + f"-{reason}.jpg"
-            path = os.path.join(self._folder(camera), day, name)
+            for later in range(5):          # names go by the second: two pictures within one never overwrite
+                name = time.strftime("%H%M%S", time.localtime(now + later)) + f"-{reason}.jpg"
+                path = os.path.join(self._folder(camera), day, name)
+                if not os.path.exists(path):
+                    break
             await asyncio.to_thread(self._write, path, data)
         except Exception as e:      # a camera that's off, a full disk: never the bridge's problem
             log.warning("%s: no picture (%s)", camera, str(e) or type(e).__name__)
