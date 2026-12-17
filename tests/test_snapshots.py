@@ -236,3 +236,41 @@ def test_settings_and_zone(tmp_path):
     whole = camscore.Scorer()
     whole.score(f1, 0)
     assert whole.score(f2, 2)[1] is True
+
+
+def test_first_picture_of_an_alert_is_judged_against_the_settled_scene(tmp_path):
+    from PIL import Image as PIL
+    from PIL import ImageDraw
+    from homekit_mqtt.camscore import Scorer
+
+    def pic(name, person=False, car=False):
+        im = PIL.new("RGB", (640, 360), (120, 130, 140))
+        d = ImageDraw.Draw(im)
+        d.rectangle((40, 200, 300, 340), fill=(60, 60, 60))
+        if person:
+            d.rectangle((400, 80, 520, 340), fill=(20, 20, 20))
+        if car:
+            d.rectangle((330, 150, 620, 300), fill=(200, 30, 30))
+        f = str(tmp_path / f"{name}.jpg")
+        im.save(f, "JPEG")
+        return f
+    empty, person, car = pic("e"), pic("p", person=True), pic("c", car=True)
+    sc, t = Scorer(), 1000.0
+
+    def run(*files):                       # an alert: its pictures 2 s apart, a minute after the last one
+        nonlocal t
+        t += 60
+        out = []
+        for f in files:
+            t += 2
+            out.append(sc.score(f, t)[1])
+        return out
+    assert run(*[empty] * 12) == [False] * 12
+    assert run(person, person, empty) == [True, False, True]      # there from the first picture on; walks off as it ends
+    assert run(empty, empty) == [False, False]                    # the false alert after it: the settled scene, no change
+    assert run(person, empty, empty) == [True, True, False]
+    assert run(car, car, car) == [True, False, False]             # a car parks and stays: the new settled scene
+    assert run(car, car) == [False, False]
+    t += 3600                                                     # much later the settled scene judges nothing
+    assert run(empty, empty) == [False, False]
+    assert run(empty, empty) == [False, False]
