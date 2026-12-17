@@ -383,7 +383,7 @@ class Snapshots:
             try:
                 if camera not in self.cameras:
                     raise ValueError("no such camera")
-                answer = {"ok": True, "settings": await asyncio.to_thread(self.set_settings, camera, json.loads(payload))}
+                answer = {"ok": True, "settings": self.set_settings(camera, json.loads(payload))}      # (here, not in a thread: one at a time)
                 log.info("%s: settings %s", camera, {k: v for k, v in answer["settings"].items() if k != "zone"})
             except (ValueError, TypeError, OSError) as e:
                 answer = {"ok": False, "error": str(e) or type(e).__name__}
