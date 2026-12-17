@@ -14,6 +14,7 @@ import logging
 import time
 from typing import Callable
 
+from aiohomekit import hkjson
 from aiohomekit.characteristic_cache import CharacteristicCacheMemory
 from aiohomekit.controller.ip import IpController
 from aiohomekit.controller.ip.pairing import IpPairing
@@ -21,9 +22,12 @@ from aiohomekit.exceptions import (
     AccessoryDisconnectedError,
     AuthenticationError,
     HomeKitException,
+    HttpErrorResponse,
+    HttpException,
     IncorrectPairingIdError,
     InvalidSignatureError,
 )
+from aiohomekit.http import HttpContentTypes
 from aiohomekit.zeroconf import HAP_TYPE_TCP, ZeroconfServiceListener
 from zeroconf import ServiceStateChange
 from zeroconf.asyncio import AsyncServiceBrowser, AsyncServiceInfo, AsyncZeroconf
@@ -344,7 +348,34 @@ class Home:
         link = self.links.get(pairing_id.lower())
         if link is None or link.pairing is None or not link.connected:
             raise WriteError("the camera isn't reachable")
-        return await asyncio.wait_for(link.pairing.image(aid, width, height), IO_TIMEOUT)
+        return await asyncio.wait_for(self._image(link, aid, width, height), IO_TIMEOUT)
+
+    async def _image(self, link, aid: int, width: int, height: int) -> bytes | None:
+        """POST /resource, as aiohomekit's pairing.image does, but saying the picture is for an event (reason 1),
+        as a home hub does when a camera sees movement. Without a reason a bridge may answer with a picture it
+        took earlier: Scrypted keeps one for 4 s and hands it out at once (so the first picture of an alert
+        showed the scene before it), and only an event gets a fresh one. An accessory that refuses the reason
+        (its event snapshots are switched off) is asked the plain way, from then on."""
+        pairing, plain = link.pairing, getattr(link, "plain_image", None)
+        if plain is None:
+            plain = link.plain_image = set()
+        await pairing._ensure_connected()
+        for event in ((False,) if aid in plain else (True, False)):
+            body = {"aid": aid, "resource-type": "image", "image-width": width, "image-height": height}
+            if event:
+                body["reason"] = 1
+            try:
+                resp = await pairing.connection.post("/resource", content_type=HttpContentTypes.JSON, body=hkjson.dump_bytes(body))
+            except (HttpException, HttpErrorResponse):      # it said no
+                continue
+            except AccessoryDisconnectedError:
+                return None
+            if resp.body and bytes(resp.body[:2]) == b"\xff\xd8":
+                if not event and aid not in plain:
+                    plain.add(aid)
+                    log.info("%s: accessory %d gives no event pictures; asking the plain way", link.name, aid)
+                return resp.body
+        return None
 
     # ------------------------------------------------------------------ writing
     async def write(self, pairing_id: str, aid: int, iid: int, value) -> None:
