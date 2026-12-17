@@ -36,7 +36,9 @@ default_room: Home           # for accessories no layout names yet
 # Camera pictures: a still whenever a HomeKit camera sees movement or its bell rings, kept under
 # <state>/snapshots/<Room>/<Accessory>/<day>/, and one on request (<prefix>/$snapshot/<Room>/<Accessory>/set).
 # snapshots:
-#   per_day: 300     # per camera
+#   per_day: 2000    # per camera
+#   every: 5         # while a camera keeps seeing movement, a picture this often (seconds; 0 = only the first)
+#   burst: 120       # …for this long at most
 #   days: 7
 #   max_mb: 3000     # the whole folder; the oldest go first
 

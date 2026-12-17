@@ -1,5 +1,8 @@
 """Camera pictures: a still from a HomeKit camera when it sees movement (or its bell is pressed), and on request.
 
+While a camera keeps seeing movement a picture is saved every `every` seconds (for `burst` seconds at most), so
+one motion alert is a short run of pictures, a few seconds apart.
+
 A camera is an accessory with a Camera RTP Stream Management service; HAP gives a still of what it sees now
 (POST /resource), nothing from the past, so the past is what was saved here:
 
@@ -37,11 +40,12 @@ PRUNE_EVERY = 3600.0
 class SnapshotConfig:
     enabled: bool = False
     dir: str = ""              # default: <state>/snapshots
-    per_day: int = 300         # saved pictures per camera per day, at most
+    per_day: int = 2000        # saved pictures per camera per day, at most
     days: int = 7              # how long they're kept
     max_mb: int = 3000         # the whole folder, at most
-    min_gap: float = 10.0      # seconds between two saved pictures of one camera
-    follow_up: float = 4.0     # a second picture this long after movement starts (someone walking up); 0 = none
+    min_gap: float = 3.0       # seconds between the first pictures of two alerts of one camera (movement that flickers)
+    every: float = 5.0         # while the movement goes on, another picture this often; 0 = only the first
+    burst: float = 120.0       # …for this long at most (movement that never ends, a camera that never says it ended)
     width: int = 1280
     height: int = 720
 
@@ -69,6 +73,7 @@ class Snapshots:
         self.last: dict[str, float] = {}                     # camera → when its last picture was saved
         self.counts: dict[tuple[str, str], int] = {}         # (camera, day) → saved that day
         self.busy: set[str] = set()
+        self.moving: dict[str, object] = {}                  # camera → the run of pictures of its movement now (a token)
         self.total: int | None = None                        # bytes in the folder (None: not measured yet)
         self._tasks: set[asyncio.Task] = set()
 
@@ -99,22 +104,38 @@ class Snapshots:
             return
         for (aid, iid), value in values.items():
             reason = self.triggers.get((link_id, aid, iid))
-            if reason is None or value is None or (reason == "motion" and not value):
-                continue
             camera = self.by_aid.get((link_id, aid))
-            if camera:
-                self._spawn(self._event(camera, reason))
+            if reason is None or value is None or not camera:
+                continue
+            if reason == "bell":
+                self._spawn(self.save(camera, reason))
+            elif not value:
+                self.moving.pop(camera, None)           # movement ended: so does its run of pictures
+            elif camera not in self.moving:             # (said again while it goes on: the same run)
+                self.moving[camera] = token = object()
+                self._spawn(self._motion(camera, token))
 
     def _spawn(self, coro) -> None:
         task = asyncio.get_running_loop().create_task(coro)
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    async def _event(self, camera: str, reason: str) -> None:
-        await self.save(camera, reason)
-        if reason == "motion" and self.cfg.follow_up > 0:
-            await asyncio.sleep(self.cfg.follow_up)
-            await self.save(camera, reason, gap=False)
+    async def _motion(self, camera: str, token: object) -> None:
+        """A picture as the movement starts, then one every `every` seconds until it ends (or `burst` is up)."""
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        try:
+            await self.save(camera, "motion")
+            n = 1
+            while self.cfg.every > 0 and n * self.cfg.every <= self.cfg.burst:
+                await asyncio.sleep(max(0.0, start + n * self.cfg.every - loop.time()))
+                if self.moving.get(camera) is not token:
+                    return
+                await self.save(camera, "motion", gap=False)
+                n = max(n + 1, int((loop.time() - start) / self.cfg.every) + 1)   # a slow camera: skip, don't bunch up
+        finally:
+            if self.moving.get(camera) is token:        # the burst is up: movement said again starts a new run
+                del self.moving[camera]
 
     # ------------------------------------------------------------------ taking and keeping
     def _folder(self, camera: str) -> str:

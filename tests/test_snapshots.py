@@ -22,7 +22,7 @@ def _camera():
 
 
 def _snaps(tmp_path, **over):
-    cfg = config.parse({"snapshots": {"follow_up": 0, **over}})
+    cfg = config.parse({"snapshots": {"every": 0, **over}})
     assert cfg.snapshots.enabled
     accs = L.parse_accessories(P, _camera())
     L.apply_layout(accs, L.empty_layout(), "Home")
@@ -54,6 +54,29 @@ def test_motion_saves_within_limits(tmp_path):
     day = os.path.join(tmp_path, "Home", "Doorbell Cam", time.strftime("%Y-%m-%d"))
     assert len(os.listdir(day)) == 2 and len(taken) == 2            # per_day
     assert json.loads(sent[0][1])["file"].endswith("-motion.jpg") and sent[0][2] is False
+
+
+def test_a_picture_every_few_seconds_while_it_moves(tmp_path):
+    s, sent, taken = _snaps(tmp_path, every=1, burst=10)
+
+    async def go():
+        s.on_values(P, {(7, 21): True}, True)
+        await asyncio.sleep(0.3)
+        s.on_values(P, {(7, 21): True}, True)          # said again: still the same run
+        await asyncio.sleep(2.0)
+        assert len(taken) == 3                         # at 0, 1 and 2 s
+        s.on_values(P, {(7, 21): False}, True)
+        await asyncio.sleep(1.3)
+        assert len(taken) == 3 and not s.moving        # it ended: no more
+    asyncio.run(go())
+
+    s, sent, taken = _snaps(tmp_path / "b", every=1, burst=1)
+
+    async def stuck():                                 # movement that never ends: `burst` ends the run
+        s.on_values(P, {(7, 21): True}, True)
+        await asyncio.sleep(2.4)
+        assert len(taken) == 2 and not s.moving
+    asyncio.run(stuck())
 
 
 def test_request_and_prune(tmp_path):
