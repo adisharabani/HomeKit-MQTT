@@ -121,7 +121,8 @@ class Snapshots:
         task.add_done_callback(self._tasks.discard)
 
     async def _motion(self, camera: str, token: object) -> None:
-        """A picture as the movement starts, then one every `every` seconds until it ends (or `burst` is up)."""
+        """A picture as the movement starts, one `every` seconds later, then one every `every` seconds until it ends
+        (or `burst` is up)."""
         loop = asyncio.get_running_loop()
         start = loop.time()
         try:
@@ -129,8 +130,8 @@ class Snapshots:
             n = 1
             while self.cfg.every > 0 and n * self.cfg.every <= self.cfg.burst:
                 await asyncio.sleep(max(0.0, start + n * self.cfg.every - loop.time()))
-                if self.moving.get(camera) is not token:
-                    return
+                if n > 1 and self.moving.get(camera) is not token:     # (the second is always taken: a camera may say
+                    return                                             # "ended" after 2 s while someone is still walking up)
                 await self.save(camera, "motion", gap=False)
                 n = max(n + 1, int((loop.time() - start) / self.cfg.every) + 1)   # a slow camera: skip, don't bunch up
         finally:

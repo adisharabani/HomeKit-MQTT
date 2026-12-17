@@ -70,6 +70,16 @@ def test_a_picture_every_few_seconds_while_it_moves(tmp_path):
         assert len(taken) == 3 and not s.moving        # it ended: no more
     asyncio.run(go())
 
+    s, sent, taken = _snaps(tmp_path / "c", every=1, burst=10)
+
+    async def short():                                 # over at once: still a second picture
+        s.on_values(P, {(7, 21): True}, True)
+        await asyncio.sleep(0.2)
+        s.on_values(P, {(7, 21): False}, True)
+        await asyncio.sleep(2.2)
+        assert len(taken) == 2
+    asyncio.run(short())
+
     s, sent, taken = _snaps(tmp_path / "b", every=1, burst=1)
 
     async def stuck():                                 # movement that never ends: `burst` ends the run
