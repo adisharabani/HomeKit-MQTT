@@ -78,3 +78,34 @@ def test_homebridge_bridges_we_are_paired_with(tmp_path):
     assert "cd" * 32 not in ident.to_json()                                            # never the bridge's private key
     assert I.add_homebridge(ident, [str(tmp_path)]) == ([], ["0E:0B:5B:F4:E3:F8"])     # nothing new the second time
     assert I.add_homebridge(ident, [str(tmp_path / "missing")]) == ([], [])
+
+
+def test_paired_accessory_without_a_key_reads_homebridge_again(tmp_path, caplog):
+    from types import SimpleNamespace as NS
+    from homekit_mqtt import config, hap
+    cfg = config.parse({"homebridge": str(tmp_path), "skip": ["0E:00:00:00:00:09"]})
+    ident = I.Identity([I.Controller("AA-BB", PUB, PRIV)], {}, {})
+    home = hap.Home(ident, cfg, on_listing=None, on_values=None, on_reachable=None)
+    grill, stray, skipped = "0e:b2:65:cb:fe:52", "0e:00:00:00:00:01", "0e:00:00:00:00:09"
+    calls = []
+    real = hap.add_homebridge
+    hap.add_homebridge = lambda i, d: calls.append(1) or real(i, d)
+    try:
+        dev = lambda sf: NS(name="Ninja Grill B6E0", model="homebridge", status_flags=sf)
+        home.check_unkeyed({grill: dev(1)}, 0)                  # not in Home yet: nothing to read
+        assert calls == []
+        home.check_unkeyed({grill: dev(0), skipped: dev(0)}, 10)   # just paired, Homebridge hasn't saved it yet
+        assert len(calls) == 1 and grill not in ident.accessories
+        home.check_unkeyed({grill: dev(0)}, 20)                 # too soon to look again
+        assert len(calls) == 1
+        _hb_file(tmp_path, "0EB265CBFE52", {"AA-BB": PUB})
+        home.check_unkeyed({grill: dev(0)}, 41)                 # retry: found
+        assert len(calls) == 2 and ident.accessories[grill] == ACC
+        home.check_unkeyed({grill: dev(0), stray: dev(0)}, 50)  # a paired stranger: one read, then retries …
+        for t in range(60, 400, 5):
+            home.check_unkeyed({grill: dev(0), stray: dev(0)}, t)
+        assert 3 < len(calls) < 15                              # … every 30 s, and none after 5 minutes
+        warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+        assert len(warnings) == 1 and stray in warnings[0] and "Homebridge" in warnings[0]
+    finally:
+        hap.add_homebridge = real

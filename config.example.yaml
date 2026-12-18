@@ -9,7 +9,7 @@ identity: /etc/homekit-mqtt/identity.json
 state: /var/lib/homekit-mqtt
 
 # Homebridge on this machine: take the keys of its bridges and child bridges that are paired with one
-# of your controllers from its pairing files, checked every minute (README: "Homebridge bridges").
+# of your controllers from its pairing files, read again when a paired accessory without a key shows up.
 # homebridge: /var/lib/homebridge/persist
 
 mqtt:

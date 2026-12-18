@@ -38,7 +38,8 @@ from .layout import Accessory, Char, parse_accessories
 
 log = logging.getLogger("homekit_mqtt.hap")
 
-HOMEBRIDGE_RESCAN = 60.0   # seconds between looks at Homebridge's pairing files for new bridges
+KEY_RETRY = 30.0       # a paired accessory without a key: look at Homebridge's pairing files again after this…
+KEY_GIVE_UP = 300.0    # …until this long after it showed up, then warn about it once
 TICK = 5.0            # seconds between looks at a link (connected? time to poll?)
 CHUNK = 40            # characteristics per read request
 RETRY_MIN, RETRY_MAX = 5.0, 300.0
@@ -98,6 +99,9 @@ class Home:
         self.hosts: dict[str, str] = {}             # IP address → the AirPlay name announced from it
         self._lookups: set[asyncio.Task] = set()
         self._differ_warned: set[str] = set()
+        self._unkeyed: dict[str, float] = {}       # paired accessory without a key → when we first saw it
+        self._unkeyed_warned: set[str] = set()
+        self._key_scan = float("-inf")             # when Homebridge's pairing files were last read
 
     # ------------------------------------------------------------------ lifecycle
     async def start(self) -> None:
@@ -175,15 +179,39 @@ class Home:
                 log.warning("Homebridge: %s has a different key from the identity file's; using the identity file's", raw)
         return added
 
+    def check_unkeyed(self, seen: dict[str, object], now: float) -> None:
+        """An accessory that is paired (with a home) but that we hold no key for: most likely a Homebridge
+        bridge just added to Home. Read Homebridge's pairing files for it at once, then every KEY_RETRY
+        (Homebridge may save the pairing a moment later); after KEY_GIVE_UP, warn once."""
+        unkeyed = {aid: d for aid, d in seen.items() if aid not in self.identity.accessories
+                   and not int(getattr(d, "status_flags", 1)) & 1 and self.cfg.wanted(aid, getattr(d, "name", ""))}
+        for aid in list(self._unkeyed):
+            if aid not in unkeyed:          # got its key, unpaired, or gone
+                del self._unkeyed[aid]
+        if not unkeyed:
+            return
+        fresh = [aid for aid in unkeyed if aid not in self._unkeyed]
+        for aid in fresh:
+            self._unkeyed[aid] = now
+        retrying = [aid for aid in unkeyed if now - self._unkeyed[aid] < KEY_GIVE_UP]
+        if self.cfg.homebridge and (fresh or (retrying and now - self._key_scan >= KEY_RETRY)):
+            self._key_scan = now
+            self.add_homebridge()
+        for aid, d in unkeyed.items():
+            if aid in self.identity.accessories or aid in self._unkeyed_warned:
+                continue
+            if now - self._unkeyed[aid] >= KEY_GIVE_UP or not self.cfg.homebridge:
+                self._unkeyed_warned.add(aid)
+                log.warning("%s (%s, %s): paired with a home, but there is no key for it in the identity file%s",
+                            getattr(d, "name", "?"), getattr(d, "model", "?"), aid,
+                            " or in Homebridge's pairing files (not paired with our controller?)" if self.cfg.homebridge else "")
+
     async def run(self) -> None:
         """Start a link for each accessory we hold a key for, as it shows up on the network."""
         warned = False
-        rescan = time.monotonic()
         while True:
-            if self.cfg.homebridge and time.monotonic() - rescan >= HOMEBRIDGE_RESCAN:
-                rescan = time.monotonic()
-                self.add_homebridge()
             seen = self.discovered()
+            self.check_unkeyed(seen, time.monotonic())
             for aid in self.identity.accessories:
                 if aid in self.links or aid not in seen:
                     continue
