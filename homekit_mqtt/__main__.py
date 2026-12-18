@@ -348,6 +348,13 @@ def main(argv: list[str] | None = None) -> int:
         identity = identity_mod.load(cfg.identity)
     except identity_mod.IdentityError as e:
         return _fail(str(e))
+    if cfg.homebridge:
+        added, differ = identity_mod.add_homebridge(identity, cfg.homebridge)
+        if added:
+            log.info("Homebridge: %d bridge key%s taken from its pairing files: %s", len(added),
+                     "" if len(added) == 1 else "s", ", ".join(added))
+        for raw in differ:
+            log.warning("Homebridge: %s has a different key from the identity file's; using the identity file's", raw)
     if args.cmd == "check":
         return cmd_check(cfg, identity, args)
     handler = {None: cmd_run, "run": cmd_run, "discover": cmd_discover, "list": cmd_list, "adopt": cmd_adopt,

@@ -33,11 +33,12 @@ from zeroconf import ServiceStateChange
 from zeroconf.asyncio import AsyncServiceBrowser, AsyncServiceInfo, AsyncZeroconf
 
 from .config import Config
-from .identity import Controller, Identity
+from .identity import Controller, Identity, add_homebridge
 from .layout import Accessory, Char, parse_accessories
 
 log = logging.getLogger("homekit_mqtt.hap")
 
+HOMEBRIDGE_RESCAN = 60.0   # seconds between looks at Homebridge's pairing files for new bridges
 TICK = 5.0            # seconds between looks at a link (connected? time to poll?)
 CHUNK = 40            # characteristics per read request
 RETRY_MIN, RETRY_MAX = 5.0, 300.0
@@ -96,6 +97,7 @@ class Home:
         self._started = 0.0
         self.hosts: dict[str, str] = {}             # IP address → the AirPlay name announced from it
         self._lookups: set[asyncio.Task] = set()
+        self._differ_warned: set[str] = set()
 
     # ------------------------------------------------------------------ lifecycle
     async def start(self) -> None:
@@ -157,10 +159,30 @@ class Home:
         """Accessory id → what it advertises (name, model, addresses, port), for everything on the LAN."""
         return {k.lower(): d.description for k, d in (self.controller.discoveries if self.controller else {}).items()}
 
+    def add_homebridge(self) -> list[str]:
+        """Take the keys of Homebridge bridges we're paired with that we don't know yet (a new child bridge)."""
+        try:
+            added, differ = add_homebridge(self.identity, self.cfg.homebridge)
+        except Exception:
+            log.exception("reading Homebridge's pairing files")
+            return []
+        if added:
+            log.info("Homebridge: added the key of %d bridge%s: %s", len(added), "" if len(added) == 1 else "s",
+                     ", ".join(added))
+        for raw in differ:
+            if raw not in self._differ_warned:
+                self._differ_warned.add(raw)
+                log.warning("Homebridge: %s has a different key from the identity file's; using the identity file's", raw)
+        return added
+
     async def run(self) -> None:
         """Start a link for each accessory we hold a key for, as it shows up on the network."""
         warned = False
+        rescan = time.monotonic()
         while True:
+            if self.cfg.homebridge and time.monotonic() - rescan >= HOMEBRIDGE_RESCAN:
+                rescan = time.monotonic()
+                self.add_homebridge()
             seen = self.discovered()
             for aid in self.identity.accessories:
                 if aid in self.links or aid not in seen:

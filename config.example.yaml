@@ -8,6 +8,10 @@ identity: /etc/homekit-mqtt/identity.json
 # and accessories.json (what each accessory is, so one that's switched off stays in the layout).
 state: /var/lib/homekit-mqtt
 
+# Homebridge on this machine: take the keys of its bridges and child bridges that are paired with one
+# of your controllers from its pairing files, checked every minute (README: "Homebridge bridges").
+# homebridge: /var/lib/homebridge/persist
+
 mqtt:
   host: 127.0.0.1
   port: 1883

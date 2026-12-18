@@ -123,9 +123,11 @@ def test_prefix_and_config_errors():
     import pytest
     feed, sent, _ = _feed({"mqtt": {"prefix": "hap"}}, adopted=False)
     assert any(t == "hap/Home/Kitchen Light/Power State" for t, _, _ in sent)
-    for bad in ({"nope": 1}, {"mqtt": {"prefix": "a/#"}}, {"poll": 0}, {"scenes": {"x": {}}}):
+    for bad in ({"nope": 1}, {"mqtt": {"prefix": "a/#"}}, {"poll": 0}, {"scenes": {"x": {}}}, {"homebridge": 5}, {"homebridge": [""]}):
         with pytest.raises(config.ConfigError):
             config.parse(bad)
+    assert config.parse({"homebridge": "/var/lib/homebridge/persist"}).homebridge == ["/var/lib/homebridge/persist"]
+    assert config.parse({}).homebridge == []
 
 
 def test_no_empty_structure_and_remembered_accessories():

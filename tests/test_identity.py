@@ -55,3 +55,26 @@ def test_file_permissions(tmp_path):
     os.chmod(p, 0o644)
     with pytest.raises(I.IdentityError):
         I.load(str(p))
+
+
+def _hb_file(folder, ident, clients, pub=ACC):
+    data = {"displayName": "Ninja Grill B6E0", "signSk": "cd" * 64, "signPk": pub, "pairedClients": clients,
+            "pairedClientsPermission": {k: 1 for k in clients}}
+    (folder / f"AccessoryInfo.{ident}.json").write_text(json.dumps(data))
+
+
+def test_homebridge_bridges_we_are_paired_with(tmp_path):
+    ident = I.Identity([I.Controller("AA-BB", PUB, PRIV)], {"0e:0b:5b:f4:e3:f8": "cc" * 32},
+                       {"0e:0b:5b:f4:e3:f8": "0E:0B:5B:F4:E3:F8"})
+    _hb_file(tmp_path, "0EB265CBFE52", {"AA-BB": PUB.upper(), "OTHER": "ee" * 32})   # ours: taken
+    _hb_file(tmp_path, "0E1314A44CBD", {})                                             # not paired: left out
+    _hb_file(tmp_path, "0E8135F70BCA", {"AA-BB": "ee" * 32})                           # our id, another key: left out
+    _hb_file(tmp_path, "0E0B5BF4E3F8", {"AA-BB": PUB}, pub="dd" * 32)                  # known, differs: the file wins
+    (tmp_path / "AccessoryInfo.0E2C7F3CC5A1.json").write_text("{broken")               # unreadable: skipped
+    added, differ = I.add_homebridge(ident, [str(tmp_path)])
+    assert added == ["0E:B2:65:CB:FE:52"] and differ == ["0E:0B:5B:F4:E3:F8"]
+    assert ident.accessories["0e:b2:65:cb:fe:52"] == ACC and ident.raw_id("0e:b2:65:cb:fe:52") == "0E:B2:65:CB:FE:52"
+    assert ident.accessories["0e:0b:5b:f4:e3:f8"] == "cc" * 32
+    assert "cd" * 32 not in ident.to_json()                                            # never the bridge's private key
+    assert I.add_homebridge(ident, [str(tmp_path)]) == ([], ["0E:0B:5B:F4:E3:F8"])     # nothing new the second time
+    assert I.add_homebridge(ident, [str(tmp_path / "missing")]) == ([], [])

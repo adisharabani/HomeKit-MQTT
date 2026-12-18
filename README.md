@@ -107,6 +107,14 @@ shred -u homekit.export
 It checks that every key pair belongs together, and the service refuses an identity file that every
 user on the machine can read. The private key is never printed or logged.
 
+### Homebridge bridges, automatically
+
+When Homebridge runs on the same machine, point `homebridge:` at its `persist` folder and the service
+reads the bridges' own pairing files (`AccessoryInfo.<id>.json`): every bridge or child bridge whose
+pairing list holds one of your controllers *with the same public key* is added, with its public key
+(never its private one). It looks at start and then once a minute, so a new child bridge, once added
+to Home, connects without a restart. The identity file wins if the two disagree about a key (logged).
+
 ## Install
 
 ```sh

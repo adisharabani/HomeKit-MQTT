@@ -25,6 +25,7 @@ The private key never appears in an error, a log line or repr().
 from __future__ import annotations
 
 import csv
+import glob
 import io
 import json
 import os
@@ -233,6 +234,54 @@ def save(identity: Identity, path: str) -> None:
     with os.fdopen(fd, "w") as f:
         f.write(identity.to_json())
     os.replace(tmp, path)
+
+
+_HB_FILE = re.compile(r"AccessoryInfo\.([0-9A-Fa-f]{12})\.json$")
+
+
+def homebridge_keys(identity: Identity, dirs: list[str]) -> dict[str, tuple[str, str]]:
+    """Accessory keys from Homebridge's own pairing files (persist/AccessoryInfo.<id>.json), for the
+    bridges and child bridges that have one of our controllers on their pairing list with our very
+    public key: accessory id (lower case) → (id as advertised, accessory public key). Unreadable or
+    odd files are skipped. The accessory's private key in those files is never kept."""
+    ours = {c.pairing_id: c.public for c in identity.controllers}
+    found: dict[str, tuple[str, str]] = {}
+    for d in dirs:
+        for path in sorted(glob.glob(os.path.join(d, "AccessoryInfo.*.json"))):
+            m = _HB_FILE.search(os.path.basename(path))
+            if not m:
+                continue
+            try:
+                if os.path.getsize(path) > MAX_BYTES:
+                    continue
+                with open(path, "rb") as f:
+                    data = json.loads(f.read())
+                clients = data.get("pairedClients") or {}
+                if not isinstance(clients, dict) or not any(
+                        isinstance(k, str) and ours.get(k) == str(v).strip().lower() for k, v in clients.items()):
+                    continue
+                pub = _hex(data.get("signPk"), 64, "accessory key")
+            except (OSError, ValueError, IdentityError, AttributeError):
+                continue
+            u = m.group(1).upper()
+            raw = ":".join(u[i:i + 2] for i in range(0, 12, 2))
+            found[raw.lower()] = (raw, pub)
+    return found
+
+
+def add_homebridge(identity: Identity, dirs: list[str]) -> tuple[list[str], list[str]]:
+    """Add the Homebridge bridges we're paired with that the identity file doesn't name yet.
+    Returns (ids added, ids whose Homebridge key differs from the identity file's – the file wins)."""
+    added, differ = [], []
+    for aid, (raw, pub) in homebridge_keys(identity, dirs).items():
+        have = identity.accessories.get(aid)
+        if have is None:
+            identity.accessories[aid] = pub
+            identity.raw_ids[aid] = raw
+            added.append(raw)
+        elif have != pub:
+            differ.append(raw)
+    return added, differ
 
 
 def new_controller(pairing_id: str) -> Controller:

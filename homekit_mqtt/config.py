@@ -39,6 +39,7 @@ class Config:
     skip: list[str] = field(default_factory=list)
     scenes: dict[str, dict[str, object]] = field(default_factory=dict)
     snapshots: SnapshotConfig = field(default_factory=SnapshotConfig)
+    homebridge: list[str] = field(default_factory=list)   # Homebridge persist folders to take bridge keys from
     log_level: str = "INFO"
 
     @property
@@ -65,12 +66,22 @@ def _number(raw: dict, key: str, default: float, minimum: float) -> float:
     return float(v)
 
 
+def _folders(v) -> list[str]:
+    if v is None:
+        return []
+    if isinstance(v, str):
+        v = [v]
+    if not isinstance(v, list) or not all(isinstance(x, str) and x.strip() for x in v):
+        raise ConfigError("homebridge: expected a folder (or a list of them)")
+    return [x.strip() for x in v]
+
+
 def parse(raw: dict | None) -> Config:
     raw = raw or {}
     if not isinstance(raw, dict):
         raise ConfigError("the config isn't a mapping")
     known = {"identity", "state", "mqtt", "poll", "refresh", "poll_all_models", "default_room", "read_only",
-             "only", "skip", "scenes", "snapshots", "log_level"}
+             "only", "skip", "scenes", "snapshots", "homebridge", "log_level"}
     extra = set(raw) - known
     if extra:
         raise ConfigError(f"unknown setting(s): {', '.join(sorted(extra))}")
@@ -112,7 +123,7 @@ def parse(raw: dict | None) -> Config:
         default_room=str(raw.get("default_room", "Home")), read_only=bool(raw.get("read_only", False)),
         only=[str(x) for x in raw.get("only") or []], skip=[str(x) for x in raw.get("skip") or []],
         scenes={str(k): {str(t): v for t, v in acts.items()} for k, acts in scenes.items()},
-        snapshots=snapshots, log_level=str(raw.get("log_level", "INFO")).upper())
+        snapshots=snapshots, homebridge=_folders(raw.get("homebridge")), log_level=str(raw.get("log_level", "INFO")).upper())
     if cfg.poll == 0:
         raise ConfigError("poll: can't be 0 (some accessories only answer when asked)")
     return cfg
