@@ -339,3 +339,34 @@ def test_a_broken_picture_is_not_scored_and_the_next_is_compared_with_the_one_be
     assert sc.score(_streaked(tmp_path, "2.jpg", 400), 2.0) == (None, False)
     score, real = sc.score(_streaked(tmp_path, "3.jpg"), 4.0)
     assert score == 0 and not real                                # like 1, not "changed" against the broken 2
+
+
+def test_pictures_of_quiet_motion_go_after_a_day(tmp_path):
+    from homekit_mqtt.camscore import VERSION
+    s, sent, taken = _snaps(tmp_path)
+    cam, day = "Home/Doorbell Cam", "2026-12-10"
+    s.set_settings(cam, {"clean": True})
+    folder = os.path.join(tmp_path, "Home", "Doorbell Cam")
+    os.makedirs(os.path.join(folder, day))
+    runs = {"quiet": ["100000", "100002", "100004"],          # judged, nothing real: goes
+            "real": ["110000", "110002"],                     # a real change in it: stays
+            "alert": ["120000", "120002"],                    # nothing real, but a clean alert (the sensor held): stays
+            "broken": ["130000", "130002"],                   # only one picture really compared: stays
+            "unscored": ["140000", "140002"]}                 # not judged yet: stays
+    scores = {}
+    for kind, times in runs.items():
+        for k, t in enumerate(times):
+            open(os.path.join(folder, day, f"{t}-motion.jpg"), "wb").write(JPEG)
+            if kind != "unscored":
+                scores[f"{t}-motion.jpg"] = [None, False] if kind == "broken" and k else [1.0, kind == "real" and k == 1]
+    open(os.path.join(folder, day, "100003-bell.jpg"), "wb").write(JPEG)        # a bell picture always stays
+    json.dump({"version": VERSION, "scores": scores}, open(os.path.join(folder, day + ".scores.json"), "w"))
+    t0 = time.mktime(time.strptime(day + "120000", "%Y-%m-%d%H%M%S"))
+    json.dump({"raw": [[t0 - 7200, 30]], "clean": [[int(t0) + 1, 5]]}, open(os.path.join(folder, day + ".alerts.json"), "w"))
+    assert s.drop_quiet(t0 + 3600) == 0                       # not a day old yet
+    assert s.drop_quiet(t0 + 2 * 86400) == 3
+    left = sorted(os.listdir(os.path.join(folder, day)))
+    assert "100003-bell.jpg" in left and not any(n.startswith("1000") and "motion" in n for n in left) and len(left) == 9
+    s.set_settings(cam, {"clean": False})                    # alerts not cleaned: nothing is dropped
+    s.cfg.quiet_hours = 24
+    assert s.drop_quiet(t0 + 3 * 86400) == 0

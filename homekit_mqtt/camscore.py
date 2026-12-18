@@ -247,6 +247,11 @@ class Scores:
                     pass
             return done
 
+    def known(self, camera: str, day: str) -> dict:
+        """{name: [score, real change]} of the pictures of that day scored so far."""
+        with self.lock:
+            return dict(self._day(camera, day))
+
     def verdict(self, camera: str, day: str, name: str) -> tuple[float | None, bool]:
         with self.lock:
             got = self._day(camera, day).get(name)

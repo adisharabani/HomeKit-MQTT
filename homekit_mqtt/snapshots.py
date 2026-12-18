@@ -29,7 +29,8 @@ camera gets clean motion alerts next to the raw ones its own motion sensor gives
 
 With "clean" on, the camera's Motion Detected on MQTT is the clean alert instead of the sensor's own (on_values).
 
-The whole folder never grows past `max_mb`: the oldest pictures go first. Files are 640 and folders 750; make
+The pictures of motion that showed no real change go after `quiet_hours` (drop_quiet; cameras whose alerts are
+cleaned). The whole folder never grows past `max_mb`: the oldest pictures go first. Files are 640 and folders 750; make
 `dir` setgid with the group that may look (the service's own state folder holds nothing else worth reading).
 """
 
@@ -44,7 +45,7 @@ import time
 from dataclasses import dataclass
 from typing import Awaitable, Callable
 
-from .camscore import Scores
+from .camscore import RUN_GAP, SHOT, Scores
 from .layout import Accessory
 
 log = logging.getLogger("homekit_mqtt.snapshots")
@@ -69,6 +70,8 @@ class SnapshotConfig:
     every: float = 2.0         # while the movement goes on, another picture this often; 0 = only the first
                                # (a camera that takes longer than this to answer just gives fewer)
     burst: float = 120.0       # …for this long at most (movement that never ends, a camera that never says it ended)
+    quiet_hours: float = 24.0  # the pictures of a motion alert that showed no real change go after this long
+                               # (cameras whose alerts are cleaned; 0 = they stay as long as the others)
     width: int = 1280
     height: int = 720
 
@@ -479,6 +482,53 @@ class Snapshots:
             log.info("pictures: over %d MB, dropped the oldest", self.cfg.max_mb)
         self.total = total
 
+    def drop_quiet(self, now: float | None = None) -> int:
+        """Delete the pictures of motion that showed nothing (`quiet_hours` after it): of each camera whose alerts
+        are cleaned, a run of motion pictures (RUN_GAP apart at most) in which every picture has been judged,
+        none shows a real change, at least 2 were really compared (a broken picture or the first of all is not, so
+a run whose only full-size picture was broken stays) and no clean alert falls. Bell pictures and the ones
+        asked for stay, and so do the alert notes. How many went."""
+        if self.cfg.quiet_hours <= 0:
+            return 0
+        now, gone = now or time.time(), 0
+        before = now - self.cfg.quiet_hours * 3600
+        for camera in list(self.cameras):
+            if not self.settings(camera)["clean"]:
+                continue
+            folder = self._folder(camera)
+            try:
+                days = sorted(d for d in os.listdir(folder) if len(d) == 10 and d[4] == "-" and d <= _day(before))
+            except OSError:
+                continue
+            for day in days:
+                try:
+                    names = sorted(n for n in os.listdir(os.path.join(folder, day)) if (m := SHOT.match(n)) and m[4] == "motion")
+                    with open(self._alert_file(camera, day)) as f:
+                        clean = [(a, a + (b if b is not None else 130)) for a, b in json.load(f).get("clean") or []]
+                except (OSError, ValueError, TypeError, AttributeError):
+                    continue        # (no alert notes that day: nothing is known to be quiet)
+                scored, run = self.scores.known(camera, day), []
+                at = lambda n: time.mktime(time.strptime(day + n[:6], "%Y-%m-%d%H%M%S"))
+                for n in names + [None]:
+                    if run and (n is None or at(n) - at(run[-1]) > RUN_GAP):
+                        first, last = at(run[0]), at(run[-1])
+                        judged = sum(1 for x in run if x in scored and scored[x][0] is not None)
+                        if last < before and judged >= 2 and all(x in scored and not scored[x][1] for x in run) and \
+                                not any(a - 6 <= last and first <= b + 6 for a, b in clean):
+                            for x in run:
+                                try:
+                                    os.remove(os.path.join(folder, day, x))
+                                    gone += 1
+                                except OSError:
+                                    pass
+                        run = []
+                    if n is not None:
+                        run.append(n)
+        if gone:
+            self.counts.clear()
+            log.info("pictures: dropped %d of motion that showed no real change", gone)
+        return gone
+
     async def _score(self) -> None:
         """Pictures with no score yet (those from before, or after a zone changed), a few at a time."""
         while True:
@@ -498,6 +548,7 @@ class Snapshots:
         self._spawn(self._score())
         while True:
             try:
+                await asyncio.to_thread(self.drop_quiet)
                 await asyncio.to_thread(self.prune)
             except Exception:
                 log.exception("pictures: tidying failed")

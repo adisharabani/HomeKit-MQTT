@@ -45,5 +45,6 @@ default_room: Home           # for accessories no layout names yet
 #   burst: 120       # …for this long at most
 #   days: 7
 #   max_mb: 3000     # the whole folder; the oldest go first
+#   quiet_hours: 24  # pictures of motion that showed no real change go after this long (0 = kept like the rest)
 
 log_level: INFO
