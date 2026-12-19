@@ -499,8 +499,10 @@ class Snapshots:
         """Delete the pictures of motion that showed nothing (`quiet_hours` after it): of each camera whose alerts
         are cleaned, a run of motion pictures (RUN_GAP apart at most) in which every picture has been judged,
         none shows a real change, at least 2 were really compared (a broken picture or the first of all is not, so
-a run whose only full-size picture was broken stays) and no clean alert falls. Bell pictures and the ones
-        asked for stay, and so do the alert notes. How many went."""
+a run whose only full-size picture was broken stays). A clean alert always has a picture with a real change,
+        so a run without one is quiet whatever the alert notes say (notes from before that rule would keep a noisy
+        night's pictures, and a full day). Bell pictures and the ones asked for stay, and so do the alert notes.
+        How many went."""
         hours = self.cfg.quiet_hours if hours is None else hours
         if hours <= 0:
             return 0
@@ -518,17 +520,16 @@ a run whose only full-size picture was broken stays) and no clean alert falls. B
                 try:
                     names = sorted(n for n in os.listdir(os.path.join(folder, day)) if (m := SHOT.match(n)) and m[4] == "motion")
                     with open(self._alert_file(camera, day)) as f:
-                        clean = [(a, a + (b if b is not None else 130)) for a, b in json.load(f).get("clean") or []]
+                        json.load(f)
                 except (OSError, ValueError, TypeError, AttributeError):
                     continue        # (no alert notes that day: nothing is known to be quiet)
                 scored, run = self.scores.known(camera, day), []
                 at = lambda n: time.mktime(time.strptime(day + n[:6], "%Y-%m-%d%H%M%S"))
                 for n in names + [None]:
                     if run and (n is None or at(n) - at(run[-1]) > RUN_GAP):
-                        first, last = at(run[0]), at(run[-1])
+                        last = at(run[-1])
                         judged = sum(1 for x in run if x in scored and scored[x][0] is not None)
-                        if last < before and judged >= 2 and all(x in scored and not scored[x][1] for x in run) and \
-                                not any(a - 6 <= last and first <= b + 6 for a, b in clean):
+                        if last < before and judged >= 2 and all(x in scored and not scored[x][1] for x in run):
                             for x in run:
                                 try:
                                     os.remove(os.path.join(folder, day, x))

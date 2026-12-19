@@ -351,7 +351,7 @@ def test_pictures_of_quiet_motion_go_after_a_day(tmp_path):
     os.makedirs(os.path.join(folder, day))
     runs = {"quiet": ["100000", "100002", "100004"],          # judged, nothing real: goes
             "real": ["110000", "110002"],                     # a real change in it: stays
-            "alert": ["120000", "120002"],                    # nothing real, but a clean alert (the sensor held): stays
+            "alert": ["120000", "120002"],                    # nothing real, though an alert of the old kind was noted: goes
             "broken": ["130000", "130002"],                   # only one picture really compared: stays
             "unscored": ["140000", "140002"]}                 # not judged yet: stays
     scores = {}
@@ -365,9 +365,9 @@ def test_pictures_of_quiet_motion_go_after_a_day(tmp_path):
     t0 = time.mktime(time.strptime(day + "120000", "%Y-%m-%d%H%M%S"))
     json.dump({"raw": [[t0 - 7200, 30]], "clean": [[int(t0) + 1, 5]]}, open(os.path.join(folder, day + ".alerts.json"), "w"))
     assert s.drop_quiet(t0 + 3600) == 0                       # not a day old yet
-    assert s.drop_quiet(t0 + 2 * 86400) == 3
+    assert s.drop_quiet(t0 + 2 * 86400) == 5
     left = sorted(os.listdir(os.path.join(folder, day)))
-    assert "100003-bell.jpg" in left and not any(n.startswith("1000") and "motion" in n for n in left) and len(left) == 9
+    assert "100003-bell.jpg" in left and not any(n.startswith("1000") and "motion" in n for n in left) and len(left) == 7
     s.set_settings(cam, {"clean": False})                    # alerts not cleaned: nothing is dropped
     s.cfg.quiet_hours = 24
     assert s.drop_quiet(t0 + 3 * 86400) == 0
