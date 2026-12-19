@@ -176,9 +176,9 @@ def test_ring_pictures_go_on_until_it_is_quiet_and_the_clean_alert_follows_them(
     assert os.path.exists(os.path.join(tmp_path, "Home", "Doorbell Cam", time.strftime("%Y-%m-%d") + ".scores.json"))
 
 
-def test_apple_alert_needs_a_few_seconds_or_a_real_change(tmp_path):
+def test_apple_alert_needs_a_real_change_however_long_the_sensor_goes_on(tmp_path):
     cam = "Home/Doorbell Cam"
-    s, said, taken = _clean_snaps(tmp_path, [False], clean=True, min_seconds=1.5)
+    s, said, taken = _clean_snaps(tmp_path, [False])
 
     async def flick():                                    # on for a moment, nothing in the pictures: no alert
         s.on_values(P, {(7, 21): True}, True)
@@ -188,16 +188,17 @@ def test_apple_alert_needs_a_few_seconds_or_a_real_change(tmp_path):
     asyncio.run(flick())
     assert said == [] and len(taken) == 2
 
-    async def stays():                                    # on for 2.5 s: an alert from 1.5 s on, until it ends
-        s.on_values(P, {(7, 21): True}, True)
-        await asyncio.sleep(1.7)
-        assert said == [True]
+    async def stays():                                    # on for 3.5 s, still nothing to see: no alert either
+        assert s.on_values(P, {(7, 21): True}, True) == {(7, 21): False}      # (cleaned without being asked to)
+        await asyncio.sleep(3.5)
         s.on_values(P, {(7, 21): False}, True)
         await asyncio.sleep(1.6)
     asyncio.run(stays())
-    assert said == [True, False] and cam not in s.clean_since
+    assert said == [] and cam not in s.clean_since and len(taken) >= 5
+    alerts = s.alerts[(cam, time.strftime("%Y-%m-%d"))]
+    assert len(alerts["raw"]) == 2 and not alerts.get("clean")
 
-    s, said, taken = _clean_snaps(tmp_path / "b", [False, True, False], clean=True, min_seconds=30)
+    s, said, taken = _clean_snaps(tmp_path / "b", [False, True, False])
 
     async def someone():                                  # short, but the second picture shows someone: an alert
         s.on_values(P, {(7, 21): True}, True)
@@ -370,3 +371,24 @@ def test_pictures_of_quiet_motion_go_after_a_day(tmp_path):
     s.set_settings(cam, {"clean": False})                    # alerts not cleaned: nothing is dropped
     s.cfg.quiet_hours = 24
     assert s.drop_quiet(t0 + 3 * 86400) == 0
+
+
+def test_a_full_day_makes_room_by_dropping_quiet_pictures(tmp_path):
+    from homekit_mqtt.camscore import VERSION
+    s, sent, taken = _snaps(tmp_path, per_day=3, min_gap=0)
+    cam, day = "Home/Doorbell Cam", time.strftime("%Y-%m-%d")
+    assert s.settings(cam)["clean"]                           # cleaned unless told otherwise
+    assert "min_seconds" not in s.set_settings(cam, {"min_seconds": 3})       # a setting of before: dropped quietly
+    folder = os.path.join(tmp_path, "Home", "Doorbell Cam")
+    os.makedirs(os.path.join(folder, day))
+    old = time.time() - 600
+    names = [time.strftime("%H%M%S", time.localtime(old + k)) + "-motion.jpg" for k in (0, 2, 4)]
+    for n in names:
+        open(os.path.join(folder, day, n), "wb").write(JPEG)
+    json.dump({"version": VERSION, "scores": {n: [0.0, False] for n in names}}, open(os.path.join(folder, day + ".scores.json"), "w"))
+    json.dump({"raw": [[int(old), 5]]}, open(os.path.join(folder, day + ".alerts.json"), "w"))
+
+    async def go():
+        return await s.save(cam, "motion"), await s.save(cam, "bell")
+    first, second = asyncio.run(go())
+    assert first and second and not any(os.path.exists(os.path.join(folder, day, n)) for n in names)

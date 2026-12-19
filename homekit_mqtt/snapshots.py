@@ -13,21 +13,30 @@ A camera is an accessory with a Camera RTP Stream Management service; HAP gives 
     <prefix>$snapshot/<Room>/<Accessory>       {"ok", "file", "time", "reason", "id"}   (also after each saved one)
 
 Every picture gets a change score and a verdict, "does it show a real change?" (camscore.py), and from those each
-camera gets clean motion alerts next to the raw ones its own motion sensor gives:
+camera gets clean motion alerts. A camera's own motion sensor is noise (a doorbell's says "movement" hundreds of
+times a night, for seconds each, with nothing in the picture), so a clean alert always needs a picture that shows
+a real change:
 
     a Ring camera ("kind": "ring")    says "movement" for a fixed 30 s and then nothing for about a minute, whatever
         happens. So its pictures go on for RING_WINDOW seconds, or until the scene is quiet again (QUIET pictures
         in a row with no real change, RING_MIN seconds at least); its clean alert runs from the first picture
         with a real change to the last one. No real change: no clean alert.
-    an Apple camera ("kind": "apple") its clean alert starts once its sensor has said "movement" for `min_seconds`
-        or a picture shows a real change, and ends with the sensor's.
+    an Apple camera ("kind": "apple") its clean alert starts with the first picture that shows a real change while
+        its sensor says "movement", and ends with the sensor's. No real change: no clean alert, however long
+        the sensor goes on.
 
     <dir>/<Room>/<Accessory>/<YYYY-MM-DD>.alerts.json     {"raw": [[start, seconds], …], "clean": [[start, seconds], …]}
-    <dir>/settings.json                                   per camera: {"clean", "kind", "sensitivity", "min_seconds", "zone"}
+    <dir>/settings.json                                   per camera: {"clean", "kind", "sensitivity", "zone"}
     <prefix>$snapshot/<Room>/<Accessory>/settings/set     (payload: JSON, the settings to change), then
     <prefix>$snapshot/<Room>/<Accessory>/settings         {"ok", "settings"}
 
-With "clean" on, the camera's Motion Detected on MQTT is the clean alert instead of the sensor's own (on_values).
+The camera's Motion Detected on MQTT is the clean alert, never the sensor's own (on_values): whoever reads the
+house (Jarvis, automations, the event log) gets clean alerts like any other event and has nothing else to look up.
+The "raw" list in the alerts file is only this module's own note, for tuning the cleaning; nothing should read it.
+("clean": false gives a camera's own sensor instead: on by default, there for a camera that takes no pictures.)
+
+A day that fills up (`per_day`) makes room by dropping its pictures of motion that showed nothing (_make_room), so
+a noisy night never leaves a camera without pictures, and so without alerts, for the rest of the day.
 
 The pictures of motion that showed no real change go after `quiet_hours` (drop_quiet; cameras whose alerts are
 cleaned). The whole folder never grows past `max_mb`: the oldest pictures go first. Files are 640 and folders 750; make
@@ -56,7 +65,9 @@ PRUNE_EVERY = 3600.0
 RING_WINDOW, RING_MIN, QUIET = 65.0, 10.0, 3
 EXTRA_AFTER = 0.5        # seconds: a Ring run takes one more picture this soon after its first full-size one (0 = not)
 SMALL = 640              # …full-size = wider than this (a Ring camera first answers with its small cloud still)
-SETTINGS = {"clean": False, "kind": "apple", "sensitivity": 5, "min_seconds": 3.0, "zone": []}
+SETTINGS = {"clean": True, "kind": "apple", "sensitivity": 5, "zone": []}
+GONE = ("min_seconds",)  # settings of before: taken (and dropped) without a word
+ROOM_EVERY, ROOM_AFTER = 300.0, 120.0   # a full day: look for quiet pictures to drop this often, those older than this
 
 
 @dataclass
@@ -109,6 +120,7 @@ class Snapshots:
         self.last: dict[str, float] = {}                     # camera → when its last picture was saved
         self.counts: dict[tuple[str, str], int] = {}         # (camera, day) → saved that day
         self.busy: set[str] = set()
+        self.room_at: dict[str, float] = {}                  # camera → when room was last made in its full day
         self.same: dict[str, int] = {}                       # camera → its last saved picture (a hash): a repeat isn't kept
         self.moving: dict[str, object] = {}                  # camera → the run of pictures of its movement now (a token)
         self.motion_out: Callable[[str, int, int, object], None] | None = None   # a camera's Motion Detected, to publish
@@ -194,8 +206,7 @@ class Snapshots:
         loop, st = asyncio.get_running_loop(), self.settings(camera)
         ring, every = st["kind"] == "ring", self.cfg.every
         limit = RING_WINDOW if ring else self.cfg.burst
-        start, began, k, calm, last_real, extra = loop.time(), time.time(), 0, 0, None, False
-        hold = None if ring else loop.call_later(st["min_seconds"], self._held, camera, token, began)
+        start, k, calm, last_real, extra = loop.time(), 0, 0, None, False
         try:
             while True:
                 if k:
@@ -223,16 +234,9 @@ class Snapshots:
                 if k * every > limit:
                     break
         finally:
-            if hold:
-                hold.cancel()
             if self.moving.get(camera) is token:        # the run is over: movement said again starts a new one
                 del self.moving[camera]
             self._clean(camera, False, last_real + every if ring and last_real else time.time())
-
-    def _held(self, camera: str, token: object, began: float) -> None:
-        """An Apple camera's sensor has said "movement" for min_seconds: that is an alert."""
-        if self.moving.get(camera) is token and self.raw.get(camera):
-            self._clean(camera, True, began)
 
     async def _real(self, camera: str, path: str) -> bool | None:
         """Does the picture show a real change? None: it wasn't judged (broken, not a picture, nothing before it)."""
@@ -296,13 +300,13 @@ class Snapshots:
             return {}
 
     def settings(self, camera: str) -> dict:
-        return {**SETTINGS, **(self.all_settings.get(camera) or {})}
+        return {**SETTINGS, **{k: v for k, v in (self.all_settings.get(camera) or {}).items() if k in SETTINGS}}
 
     def set_settings(self, camera: str, new: dict) -> dict:
         """Change some of a camera's settings (ValueError: one isn't right). Another zone or sensitivity: its
         pictures are scored again."""
         st = self.settings(camera)
-        if not isinstance(new, dict) or set(new) - set(SETTINGS):
+        if not isinstance(new, dict) or set(new) - set(SETTINGS) - set(GONE):
             raise ValueError("settings: " + ", ".join(SETTINGS))
         if "clean" in new:
             st["clean"] = bool(new["clean"])
@@ -310,7 +314,7 @@ class Snapshots:
             if new["kind"] not in ("ring", "apple"):
                 raise ValueError("kind: ring or apple")
             st["kind"] = new["kind"]
-        for k, lo, hi in (("sensitivity", 1, 10), ("min_seconds", 0, 60)):
+        for k, lo, hi in (("sensitivity", 1, 10),):
             if k in new:
                 v = float(new[k])
                 if not lo <= v <= hi:
@@ -368,7 +372,7 @@ class Snapshots:
             return None
         if gap and now - self.last.get(camera, 0) < self.cfg.min_gap:
             return None
-        if self._count(camera, day) >= self.cfg.per_day:
+        if self._count(camera, day) >= self.cfg.per_day and not await self._make_room(camera, now):
             return None
         self.busy.add(camera)
         try:
@@ -482,17 +486,27 @@ class Snapshots:
             log.info("pictures: over %d MB, dropped the oldest", self.cfg.max_mb)
         self.total = total
 
-    def drop_quiet(self, now: float | None = None) -> int:
+    async def _make_room(self, camera: str, now: float) -> bool:
+        """The camera's day is full: drop its pictures of motion that showed nothing (the ones a couple of minutes
+        old already). True when there is room again."""
+        if not self.settings(camera)["clean"] or now - self.room_at.get(camera, 0) < ROOM_EVERY:
+            return False
+        self.room_at[camera] = now
+        await asyncio.to_thread(self.drop_quiet, now, ROOM_AFTER / 3600, camera)
+        return self._count(camera, _day(now)) < self.cfg.per_day
+
+    def drop_quiet(self, now: float | None = None, hours: float | None = None, only: str | None = None) -> int:
         """Delete the pictures of motion that showed nothing (`quiet_hours` after it): of each camera whose alerts
         are cleaned, a run of motion pictures (RUN_GAP apart at most) in which every picture has been judged,
         none shows a real change, at least 2 were really compared (a broken picture or the first of all is not, so
 a run whose only full-size picture was broken stays) and no clean alert falls. Bell pictures and the ones
         asked for stay, and so do the alert notes. How many went."""
-        if self.cfg.quiet_hours <= 0:
+        hours = self.cfg.quiet_hours if hours is None else hours
+        if hours <= 0:
             return 0
         now, gone = now or time.time(), 0
-        before = now - self.cfg.quiet_hours * 3600
-        for camera in list(self.cameras):
+        before = now - hours * 3600
+        for camera in [only] if only else list(self.cameras):
             if not self.settings(camera)["clean"]:
                 continue
             folder = self._folder(camera)
