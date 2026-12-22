@@ -21,7 +21,9 @@ a real change:
     a Ring camera ("kind": "ring")    says "movement" for a fixed 30 s and then nothing for about a minute, whatever
         happens. So its pictures go on for RING_WINDOW seconds, or until the scene is quiet again (QUIET pictures
         in a row with no real change, RING_MIN seconds at least); its clean alert runs from the first picture
-        with a real change to the last one. No real change: no clean alert.
+        with a real change to the last one. No real change: no clean alert. A run that saw real movement and
+        ends with something new still in view (a car that parked, its driver not out yet) is watched for WATCH
+        seconds more, the alert off; the first sign of movement (a picture, or the sensor) starts it again.
     an Apple camera ("kind": "apple") its clean alert starts with the first picture that shows a real change while
         its sensor says "movement", and ends with the sensor's. No real change: no clean alert, however long
         the sensor goes on.
@@ -66,6 +68,10 @@ PRUNE_EVERY = 3600.0
 RING_WINDOW, RING_MIN, QUIET = 65.0, 10.0, 3
 EXTRA_AFTER = 0.5        # seconds: a Ring run takes one more picture this soon after its first full-size one (0 = not)
 SMALL = 640              # …full-size = wider than this (a Ring camera first answers with its small cloud still)
+WATCH = 300.0            # seconds: a Ring run that ends calm, but with something new still in view (a car that
+                         # parked, its driver not out yet), is watched this long more: a picture every `every` s,
+                         # the alert off; real movement in one, or the camera's own sensor, starts the alert again
+WATCH_KEEP = 30.0        # …of the calm pictures while watching only one this often is kept (the rest showed nothing)
 BELL_AFTER = 16.0        # seconds: after a ring, a picture every `every` s this long (whoever rang walks into view;
                          # the one taken as it rings often shows the scene from a moment before, without them)
 SETTINGS = {"clean": True, "kind": "apple", "sensitivity": 5, "zone": []}
@@ -126,6 +132,7 @@ class Snapshots:
         self.room_at: dict[str, float] = {}                  # camera → when room was last made in its full day
         self.same: dict[str, int] = {}                       # camera → its last saved picture (a hash): a repeat isn't kept
         self.moving: dict[str, object] = {}                  # camera → the run of pictures of its movement now (a token)
+        self.poke: dict[str, asyncio.Event] = {}              # camera → set when its sensor says movement during a run
         self.motion_out: Callable[[str, int, int, object], None] | None = None   # a camera's Motion Detected, to publish
         self.motion_key: dict[str, tuple[str, int, int]] = {}                     # camera → its Motion Detected
         self.raw: dict[str, bool] = {}                       # camera → what its own sensor says now
@@ -195,6 +202,8 @@ class Snapshots:
             elif camera not in self.moving:             # (said again while it goes on: the same run)
                 self.moving[camera] = token = object()
                 self._spawn(self._motion(camera, token))
+            elif camera in self.poke:                   # …a run that is only watching goes back to work at once
+                self.poke[camera].set()
         return out
 
     def _spawn(self, coro) -> None:
@@ -223,13 +232,47 @@ class Snapshots:
     async def _motion(self, camera: str, token: object) -> None:
         """The run of pictures of one movement: one as it starts, one `every` seconds later, then one every
         `every` seconds until it ends (or `burst` is up) — for a Ring camera until the scene is quiet again
-        (or RING_WINDOW is up), whatever its sensor says. The pictures' verdicts make the clean alert."""
+        (or RING_WINDOW is up), whatever its sensor says. The pictures' verdicts make the clean alert.
+
+        A Ring camera's run that saw real movement and ends with the scene still unlike the settled one (a car
+        that parked) goes on watching: the alert ends, a picture every `every` seconds for WATCH seconds, and
+        whichever comes first, a picture with real movement or the camera's own sensor, makes it a run again at
+        once (the alert back on with the picture). It stops when the scene is back as it was, or WATCH is up."""
         loop, st = asyncio.get_running_loop(), self.settings(camera)
         ring, every = st["kind"] == "ring", self.cfg.every
         limit = RING_WINDOW if ring else self.cfg.burst
         start, k, calm, last_real, extra = loop.time(), 0, 0, None, False
+        seen_real, last_path, watching, watch_start, back, kept = False, None, False, 0.0, 0, 0.0
+        poke = self.poke[camera] = asyncio.Event()
         try:
             while True:
+                if watching:
+                    try:
+                        await asyncio.wait_for(poke.wait(), every)
+                    except asyncio.TimeoutError:
+                        pass
+                    poked = poke.is_set()
+                    poke.clear()
+                    at = time.time()
+                    path = await self.save(camera, "motion", gap=False)
+                    real = await self._real(camera, path) if path else None
+                    if real or poked:           # movement: a run again, from now
+                        watching, start, k, calm, seen_real = False, loop.time(), 1, 0, bool(real)
+                        if real:
+                            last_real = at
+                            self._clean(camera, True, at)
+                        log.info("%s: movement while watching (%s): a run again", camera, "picture" if real else "sensor")
+                        continue
+                    if path and real is not None:
+                        differs = await asyncio.to_thread(self.scores.differs, camera, path, at)
+                        back = back + 1 if differs is False else 0
+                        if at - kept < WATCH_KEEP and back < 2:
+                            self._drop(camera, path)        # calm, and one was kept not long ago
+                        else:
+                            kept = at
+                    if back >= 2 or loop.time() - watch_start > WATCH:
+                        break
+                    continue
                 if k:
                     await asyncio.sleep(max(0.0, start + k * every - loop.time()))
                     if not ring and k > 1 and self.moving.get(camera) is not token:   # (the second is always taken:
@@ -242,22 +285,44 @@ class Snapshots:
                 for at, path in shots:
                     real = await self._real(camera, path) if path else None
                     if real:
-                        calm, last_real = 0, at
+                        calm, last_real, seen_real = 0, at, True
                         self._clean(camera, True, at)
                     elif real is not None:      # (None: not judged, e.g. a broken picture: neither change nor calm)
                         calm += 1
+                    if real is not None:
+                        last_path = (path, at)
                 if every <= 0:
                     break
                 elapsed = loop.time() - start
-                if ring and calm >= QUIET and elapsed >= RING_MIN:
-                    break
                 k = max(k + 1, int(elapsed / every) + 1)    # a slow camera: skip, don't bunch up
-                if k * every > limit:
+                if (ring and calm >= QUIET and elapsed >= RING_MIN) or k * every > limit:
+                    if ring and WATCH > 0 and seen_real and last_path and \
+                            await asyncio.to_thread(self.scores.differs, camera, *last_path):
+                        self._clean(camera, False, last_real + every if last_real else time.time())
+                        watching, watch_start, back, kept = True, loop.time(), 0, time.time()
+                        poke.clear()
+                        log.info("%s: calm, but something new is still in view: watching", camera)
+                        continue
                     break
         finally:
+            if self.poke.get(camera) is poke:
+                del self.poke[camera]
             if self.moving.get(camera) is token:        # the run is over: movement said again starts a new one
                 del self.moving[camera]
             self._clean(camera, False, last_real + every if ring and last_real else time.time())
+
+    def _drop(self, camera: str, path: str) -> None:
+        """A picture that showed nothing while watching: gone at once (its score stays noted)."""
+        try:
+            size = os.path.getsize(path)
+            os.remove(path)
+        except OSError:
+            return
+        day = os.path.basename(os.path.dirname(path))
+        if self.counts.get((camera, day)):
+            self.counts[(camera, day)] -= 1
+        if self.total is not None:
+            self.total -= size
 
     async def _real(self, camera: str, path: str) -> bool | None:
         """Does the picture show a real change? None: it wasn't judged (broken, not a picture, nothing before it)."""

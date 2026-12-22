@@ -128,6 +128,16 @@ class Scorer:
         changed = sum(1 for v, u, z in zip(c, usual, look) if z and v >= max(FLOOR, TIMES * u + 3))
         return round(100 * changed / sum(look), 1)
 
+    def differs(self, file: str, t: float) -> bool | None:
+        """Does the picture differ (really) from the settled scene, e.g. a car that came and stayed? None: no
+        fresh settled scene to tell by, or not a picture."""
+        if self.ref is None or t - self.ref_t > STALE:
+            return None
+        try:
+            return self._share(cells(self.ref, signature(file))) >= self.real
+        except Exception:
+            return None
+
     def score(self, file: str, t: float = 0.0) -> tuple[float | None, bool]:
         """(score, real change) of the picture taken at `t`."""
         try:
@@ -251,6 +261,12 @@ class Scores:
         """{name: [score, real change]} of the pictures of that day scored so far."""
         with self.lock:
             return dict(self._day(camera, day))
+
+    def differs(self, camera: str, file: str, t: float) -> bool | None:
+        """Scorer.differs of the camera's scorer (None before it has scored anything)."""
+        with self.lock:
+            sc = self.scorers.get(camera)
+            return sc.differs(file, t) if sc else None
 
     def verdict(self, camera: str, day: str, name: str) -> tuple[float | None, bool]:
         with self.lock:

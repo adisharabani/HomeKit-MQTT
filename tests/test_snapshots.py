@@ -413,3 +413,84 @@ def test_a_ring_keeps_taking_pictures_for_a_while(tmp_path, monkeypatch):
     assert len(taken) == 3 and not s.moving                    # at 0, 1 and 2 s; no motion run
     assert all(json.loads(x[1])["reason"] == "bell" for x in sent if "$snapshot" in x[0])
     assert all(n.endswith("-bell.jpg") for n in os.listdir(day))
+
+
+def _scripted(tmp_path, monkeypatch, verdicts, differs):
+    """A Ring camera whose pictures' verdicts (real change?) and likeness to the settled scene come from lists."""
+    from homekit_mqtt import snapshots
+    monkeypatch.setattr(snapshots, "RING_MIN", 0.0)
+    monkeypatch.setattr(snapshots, "QUIET", 2)
+    monkeypatch.setattr(snapshots, "EXTRA_AFTER", 0)
+    s, sent, taken = _snaps(tmp_path, every=0.2, burst=20, min_gap=0)
+    s.set_settings("Home/Doorbell Cam", {"kind": "ring"})
+    pics, clean = [], []
+    folder = os.path.join(tmp_path, "pics")
+    os.makedirs(folder, exist_ok=True)
+
+    async def save(camera, reason, gap=True):
+        p = os.path.join(folder, f"{len(pics):03d}.jpg")
+        open(p, "wb").write(JPEG)
+        pics.append(p)
+        return p
+
+    async def real(camera, path):
+        i = pics.index(path)
+        return verdicts.get(i, False)
+    s.save, s._real = save, real
+    s.scores.differs = lambda camera, path, t: differs(pics.index(path))
+    orig = s._clean
+    s._clean = lambda camera, on, t: (on != (camera in s.clean_since) and clean.append(on), orig(camera, on, t))
+    return s, pics, clean, folder
+
+
+def test_a_ring_run_that_ends_with_a_car_still_there_keeps_watching(tmp_path, monkeypatch):
+    from homekit_mqtt import snapshots
+    monkeypatch.setattr(snapshots, "WATCH", 30.0)
+    monkeypatch.setattr(snapshots, "WATCH_KEEP", 1.0)
+    # a car comes (0), stays (1, 2: calm, still unlike before), the driver gets out (8), then all is calm
+    s, pics, clean, folder = _scripted(tmp_path, monkeypatch, {0: True, 8: True}, lambda i: i < 14)
+
+    async def go():
+        s.on_values(P, {(7, 21): True}, True)
+        await asyncio.sleep(1.4)
+        assert clean[:2] == [True, False] and s.moving               # calm: the alert ended, still watching
+        await asyncio.sleep(1.0)
+        assert clean[:3] == [True, False, True]                     # the driver: the alert again, by the picture
+        await asyncio.sleep(4.0)
+        assert not s.moving and clean[-1] is False                  # back as it was (from 14 on): done
+    asyncio.run(go())
+    assert 16 <= len(pics) and len(os.listdir(folder)) < len(pics)  # calm pictures while watching mostly dropped
+
+
+def test_the_cameras_own_sensor_ends_watching_at_once(tmp_path, monkeypatch):
+    from homekit_mqtt import snapshots
+    monkeypatch.setattr(snapshots, "WATCH", 30.0)
+    s, pics, clean, folder = _scripted(tmp_path, monkeypatch, {0: True}, lambda i: True)
+    s.cfg.every = 0.5
+
+    async def go():
+        s.on_values(P, {(7, 21): True}, True)
+        await asyncio.sleep(1.7)                                     # 0, 0.5, 1.0: calm, watching; 1.5 a watch picture
+        assert s.moving and clean == [True, False]
+        n = len(pics)
+        s.on_values(P, {(7, 21): True}, True)                       # the sensor: a picture at once, not at 2.0
+        await asyncio.sleep(0.1)
+        assert len(pics) == n + 1
+    asyncio.run(go())
+
+
+def test_no_watching_without_real_movement_or_when_the_scene_is_as_before(tmp_path, monkeypatch):
+    s, pics, clean, folder = _scripted(tmp_path, monkeypatch, {}, lambda i: True)     # nothing real: no alert, no watch
+
+    async def go():
+        s.on_values(P, {(7, 21): True}, True)
+        await asyncio.sleep(1.0)
+        assert not s.moving and clean == []
+    asyncio.run(go())
+    s, pics, clean, folder = _scripted(tmp_path / "b", monkeypatch, {0: True}, lambda i: False)   # it left again
+
+    async def go2():
+        s.on_values(P, {(7, 21): True}, True)
+        await asyncio.sleep(1.0)
+        assert not s.moving and clean == [True, False]
+    asyncio.run(go2())
