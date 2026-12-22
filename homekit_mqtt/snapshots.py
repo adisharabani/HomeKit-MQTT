@@ -243,6 +243,7 @@ class Snapshots:
         limit = RING_WINDOW if ring else self.cfg.burst
         start, k, calm, last_real, extra = loop.time(), 0, 0, None, False
         seen_real, last_path, watching, watch_start, back, kept = False, None, False, 0.0, 0, 0.0
+        last_w = 0                                      # the width of the last judged picture (Ring)
         poke = self.poke[camera] = asyncio.Event()
         try:
             while True:
@@ -256,6 +257,10 @@ class Snapshots:
                     at = time.time()
                     path = await self.save(camera, "motion", gap=False)
                     real = await self._real(camera, path) if path else None
+                    w = _width(path) if path else 0
+                    if w and last_w and w != last_w:    # a Ring camera's live stream ended: its small cloud still
+                        real = None                     # now, unlike the last full-size picture but no movement
+                    last_w = w or last_w
                     if real or poked:           # movement: a run again, from now
                         watching, start, k, calm, seen_real = False, loop.time(), 1, 0, bool(real)
                         if real:
@@ -290,7 +295,7 @@ class Snapshots:
                     elif real is not None:      # (None: not judged, e.g. a broken picture: neither change nor calm)
                         calm += 1
                     if real is not None:
-                        last_path = (path, at)
+                        last_path, last_w = (path, at), _width(path) if ring else 0
                 if every <= 0:
                     break
                 elapsed = loop.time() - start

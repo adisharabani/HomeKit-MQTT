@@ -494,3 +494,17 @@ def test_no_watching_without_real_movement_or_when_the_scene_is_as_before(tmp_pa
         await asyncio.sleep(1.0)
         assert not s.moving and clean == [True, False]
     asyncio.run(go2())
+
+
+def test_watching_ignores_the_switch_to_a_small_cloud_still(tmp_path, monkeypatch):
+    from homekit_mqtt import snapshots
+    monkeypatch.setattr(snapshots, "WATCH", 30.0)
+    # the live stream ends at picture 5: small stills from then, the first one unlike the last full-size one
+    s, pics, clean, folder = _scripted(tmp_path, monkeypatch, {0: True, 5: True}, lambda i: True)
+    monkeypatch.setattr(snapshots, "_width", lambda path: 1920 if int(os.path.basename(path)[:3]) < 5 else 640)
+
+    async def go():
+        s.on_values(P, {(7, 21): True}, True)
+        await asyncio.sleep(1.6)
+        assert len(pics) >= 7 and s.moving and clean == [True, False]     # still watching, no alert again
+    asyncio.run(go())
