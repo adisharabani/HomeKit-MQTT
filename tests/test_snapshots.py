@@ -453,6 +453,7 @@ def test_a_ring_run_that_ends_with_a_car_still_there_keeps_watching(tmp_path, mo
 
     async def go():
         s.on_values(P, {(7, 21): True}, True)
+        s.on_values(P, {(7, 21): False}, True)              # (the sensor's own end: not looked at for a while)
         await asyncio.sleep(1.4)
         assert clean[:2] == [True, False] and s.moving               # calm: the alert ended, still watching
         await asyncio.sleep(1.0)
@@ -471,10 +472,12 @@ def test_the_cameras_own_sensor_ends_watching_at_once(tmp_path, monkeypatch):
 
     async def go():
         s.on_values(P, {(7, 21): True}, True)
+        s.on_values(P, {(7, 21): False}, True)              # (the sensor's own end: not looked at for a while)
         await asyncio.sleep(1.7)                                     # 0, 0.5, 1.0: calm, watching; 1.5 a watch picture
         assert s.moving and clean == [True, False]
         n = len(pics)
         s.on_values(P, {(7, 21): True}, True)                       # the sensor: a picture at once, not at 2.0
+        s.on_values(P, {(7, 21): False}, True)
         await asyncio.sleep(0.1)
         assert len(pics) == n + 1
     asyncio.run(go())
@@ -485,6 +488,7 @@ def test_no_watching_without_real_movement_or_when_the_scene_is_as_before(tmp_pa
 
     async def go():
         s.on_values(P, {(7, 21): True}, True)
+        s.on_values(P, {(7, 21): False}, True)              # (the sensor's own end: not looked at for a while)
         await asyncio.sleep(1.0)
         assert not s.moving and clean == []
     asyncio.run(go())
@@ -492,6 +496,7 @@ def test_no_watching_without_real_movement_or_when_the_scene_is_as_before(tmp_pa
 
     async def go2():
         s.on_values(P, {(7, 21): True}, True)
+        s.on_values(P, {(7, 21): False}, True)              # (the sensor's own end: not looked at for a while)
         await asyncio.sleep(1.0)
         assert not s.moving and clean == [True, False]
     asyncio.run(go2())
@@ -506,6 +511,20 @@ def test_watching_ignores_the_switch_to_a_small_cloud_still(tmp_path, monkeypatc
 
     async def go():
         s.on_values(P, {(7, 21): True}, True)
+        s.on_values(P, {(7, 21): False}, True)              # (the sensor's own end: not looked at for a while)
         await asyncio.sleep(1.6)
         assert len(pics) >= 7 and s.moving and clean == [True, False]     # still watching, no alert again
+    asyncio.run(go())
+
+
+def test_a_ring_run_goes_on_while_its_sensor_says_movement(tmp_path, monkeypatch):
+    s, pics, clean, folder = _scripted(tmp_path, monkeypatch, {}, lambda i: False)   # nothing real in view
+
+    async def go():
+        s.on_values(P, {(7, 21): True}, True)
+        await asyncio.sleep(1.2)
+        assert s.moving                                      # calm, but the sensor is still on: still looking
+        s.on_values(P, {(7, 21): False}, True)
+        await asyncio.sleep(0.6)
+        assert not s.moving and clean == []                  # sensor off and calm: over, and no alert
     asyncio.run(go())

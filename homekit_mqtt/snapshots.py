@@ -20,7 +20,7 @@ a real change:
 
     a Ring camera ("kind": "ring")    says "movement" for a fixed 30 s and then nothing for about a minute, whatever
         happens. So its pictures go on for RING_WINDOW seconds, or until the scene is quiet again (QUIET pictures
-        in a row with no real change, RING_MIN seconds at least); its clean alert runs from the first picture
+        in a row with no real change, RING_MIN seconds at least, and its sensor no longer saying movement); its clean alert runs from the first picture
         with a real change to the last one. No real change: no clean alert. A run that saw real movement and
         ends with something new still in view (a car that parked, its driver not out yet) is watched for WATCH
         seconds more, the alert off; the first sign of movement (a picture, or the sensor) starts it again.
@@ -305,7 +305,9 @@ class Snapshots:
                     break
                 elapsed = loop.time() - start
                 k = max(k + 1, int(elapsed / every) + 1)    # a slow camera: skip, don't bunch up
-                if (ring and calm >= QUIET and elapsed >= RING_MIN) or k * every > limit:
+                # (a Ring run goes on while its own sensor still says movement: it is on for 30 s and then deaf for
+                # about a minute, so ending sooner left that whole stretch unseen, e.g. a garage door opening)
+                if (ring and calm >= QUIET and elapsed >= RING_MIN and not self.raw.get(camera)) or k * every > limit:
                     if ring and WATCH > 0 and seen_real and last_path and \
                             await asyncio.to_thread(self.scores.differs, camera, *last_path):
                         self._clean(camera, False, last_real + every if last_real else time.time())
