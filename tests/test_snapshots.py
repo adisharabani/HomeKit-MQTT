@@ -392,3 +392,24 @@ def test_a_full_day_makes_room_by_dropping_quiet_pictures(tmp_path):
         return await s.save(cam, "motion"), await s.save(cam, "bell")
     first, second = asyncio.run(go())
     assert first and second and not any(os.path.exists(os.path.join(folder, day, n)) for n in names)
+
+
+def test_a_ring_keeps_taking_pictures_for_a_while(tmp_path, monkeypatch):
+    from homekit_mqtt import snapshots
+    monkeypatch.setattr(snapshots, "BELL_AFTER", 2.0)
+    s, sent, taken = _snaps(tmp_path, every=1, burst=10)
+    s.triggers[(P, 7, 21)] = "bell"                    # (the test camera's sensor, as its bell)
+    real = s.take
+
+    async def fresh(*a):
+        return bytearray(await real(*a) + bytes([len(taken)]))
+    s.take = fresh
+
+    async def go():
+        s.on_values(P, {(7, 21): 0}, True)
+        await asyncio.sleep(2.6)
+    asyncio.run(go())
+    day = os.path.join(tmp_path, "Home", "Doorbell Cam", time.strftime("%Y-%m-%d"))
+    assert len(taken) == 3 and not s.moving                    # at 0, 1 and 2 s; no motion run
+    assert all(json.loads(x[1])["reason"] == "bell" for x in sent if "$snapshot" in x[0])
+    assert all(n.endswith("-bell.jpg") for n in os.listdir(day))

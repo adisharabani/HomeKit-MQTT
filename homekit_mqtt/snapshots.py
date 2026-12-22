@@ -1,7 +1,8 @@
 """Camera pictures: a still from a HomeKit camera when it sees movement (or its bell is pressed), and on request.
 
 While a camera keeps seeing movement a picture is saved every `every` seconds (for `burst` seconds at most), so
-one motion alert is a short run of pictures, a few seconds apart.
+one motion alert is a short run of pictures, a few seconds apart. A ring is a picture at once and then one every
+`every` seconds for BELL_AFTER seconds, all kept as "-bell": whoever rang is often not in view yet as it rings.
 
 A camera is an accessory with a Camera RTP Stream Management service; HAP gives a still of what it sees now
 (POST /resource), nothing from the past, so the past is what was saved here:
@@ -65,6 +66,8 @@ PRUNE_EVERY = 3600.0
 RING_WINDOW, RING_MIN, QUIET = 65.0, 10.0, 3
 EXTRA_AFTER = 0.5        # seconds: a Ring run takes one more picture this soon after its first full-size one (0 = not)
 SMALL = 640              # …full-size = wider than this (a Ring camera first answers with its small cloud still)
+BELL_AFTER = 16.0        # seconds: after a ring, a picture every `every` s this long (whoever rang walks into view;
+                         # the one taken as it rings often shows the scene from a moment before, without them)
 SETTINGS = {"clean": True, "kind": "apple", "sensitivity": 5, "zone": []}
 GONE = ("min_seconds",)  # settings of before: taken (and dropped) without a word
 ROOM_EVERY, ROOM_AFTER = 300.0, 120.0   # a full day: look for quiet pictures to drop this often, those older than this
@@ -169,7 +172,7 @@ class Snapshots:
                 continue
             if reason == "bell":
                 if live:
-                    self._spawn(self.save(camera, reason))
+                    self._spawn(self._bell(camera))
                 continue
             if self.settings(camera)["clean"]:
                 if out is values:
@@ -198,6 +201,24 @@ class Snapshots:
         task = asyncio.get_running_loop().create_task(coro)
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+
+    async def _bell(self, camera: str) -> None:
+        """A ring: a picture at once, then one every `every` seconds for BELL_AFTER seconds (all "-bell", kept
+        like the first), scored so the reader can pick the one that shows who rang (Jarvis: cameras.best_of)."""
+        loop = asyncio.get_running_loop()
+        start, every = loop.time(), self.cfg.every
+        await self.save(camera, "bell", gap=False)          # (a ring always gets its picture, however soon)
+        if every <= 0 or BELL_AFTER <= 0:
+            return
+        k = 1
+        while k * every <= BELL_AFTER:
+            await asyncio.sleep(max(0.0, start + k * every - loop.time()))
+            await self.save(camera, "bell", gap=False)      # (the very same picture again isn't kept)
+            k = max(k + 1, int((loop.time() - start) / every) + 1)
+        try:
+            await asyncio.to_thread(self.scores.update, camera)
+        except Exception:
+            log.exception("%s: scoring failed", camera)
 
     async def _motion(self, camera: str, token: object) -> None:
         """The run of pictures of one movement: one as it starts, one `every` seconds later, then one every
