@@ -1,8 +1,10 @@
 """Camera pictures: a still from a HomeKit camera when it sees movement (or its bell is pressed), and on request.
 
 While a camera keeps seeing movement a picture is saved every `every` seconds (for `burst` seconds at most), so
-one motion alert is a short run of pictures, a few seconds apart. A ring is a picture at once and then one every
-`every` seconds for BELL_AFTER seconds, all kept as "-bell": whoever rang is often not in view yet as it rings.
+one motion alert is a short run of pictures, a few seconds apart. A ring is part of that run: it joins the one
+going on (a picture at once) or starts one, the run goes on for BELL_AFTER seconds at least, and its pictures of
+that time are kept as "-bell" (whoever rang is often not in view yet as it rings). They are judged like the others,
+so someone at the bell makes a clean alert too.
 
 A camera is an accessory with a Camera RTP Stream Management service; HAP gives a still of what it sees now
 (POST /resource), nothing from the past, so the past is what was saved here:
@@ -139,6 +141,7 @@ class Snapshots:
         self.same: dict[str, int] = {}                       # camera → its last saved picture (a hash): a repeat isn't kept
         self.moving: dict[str, object] = {}                  # camera → the run of pictures of its movement now (a token)
         self.last_score: dict[str, float] = {}               # camera → the change score of its last judged picture
+        self.bell_until: dict[str, float] = {}               # camera → its bell rang: pictures are "-bell" until then
         self.poke: dict[str, asyncio.Event] = {}              # camera → set when its sensor says movement during a run
         self.motion_out: Callable[[str, int, int, object], None] | None = None   # a camera's Motion Detected, to publish
         self.motion_key: dict[str, tuple[str, int, int]] = {}                     # camera → its Motion Detected
@@ -185,8 +188,13 @@ class Snapshots:
             if reason is None or value is None or not camera:
                 continue
             if reason == "bell":
-                if live:
-                    self._spawn(self._bell(camera))
+                if live:                                # a ring is part of the run of pictures: it joins the one
+                    self.bell_until[camera] = time.time() + BELL_AFTER      # going on (a picture at once), or
+                    if camera in self.poke:                                 # starts one
+                        self.poke[camera].set()
+                    else:
+                        self.moving[camera] = token = object()
+                        self._spawn(self._motion(camera, token))
                 continue
             if self.settings(camera)["clean"]:
                 if out is values:
@@ -218,27 +226,6 @@ class Snapshots:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    async def _bell(self, camera: str) -> None:
-        """A ring: a picture at once, then one every `every` seconds for BELL_AFTER seconds (all "-bell", kept
-        like the first), scored so the reader can pick the one that shows who rang (Jarvis: cameras.best_of)."""
-        loop = asyncio.get_running_loop()
-        start, every = loop.time(), self.cfg.every
-        for _ in range(5):                                  # a ring always gets its picture, however soon:
-            if await self.save(camera, "bell", gap=False) or camera not in self.busy:
-                break                                       # (not taken only because a motion picture was being
-            await asyncio.sleep(0.4)                        # fetched just then: again in a moment)
-        if every <= 0 or BELL_AFTER <= 0:
-            return
-        k = 1
-        while k * every <= BELL_AFTER:
-            await asyncio.sleep(max(0.0, start + k * every - loop.time()))
-            await self.save(camera, "bell", gap=False)      # (the very same picture again isn't kept)
-            k = max(k + 1, int((loop.time() - start) / every) + 1)
-        try:
-            await asyncio.to_thread(self.scores.update, camera)
-        except Exception:
-            log.exception("%s: scoring failed", camera)
-
     async def _motion(self, camera: str, token: object) -> None:
         """The run of pictures of one movement: one as it starts, one `every` seconds later, then one every
         `every` seconds until it ends (or `burst` is up) — for a Ring camera until the scene is quiet again
@@ -257,6 +244,8 @@ class Snapshots:
         seen_real, last_path, watching, watch_until, back, kept = False, None, False, 0.0, 0, 0.0
         last_w = 0                                      # the width of the last judged picture (Ring)
         linger = False                                  # calm, going on only for the sensor's sake
+        belled = lambda: time.time() < self.bell_until.get(camera, 0)     # its bell rang a moment ago
+        why = lambda: "bell" if belled() else "motion"
         poke = self.poke[camera] = asyncio.Event()
         try:
             while True:
@@ -268,7 +257,7 @@ class Snapshots:
                     poked = poke.is_set()
                     poke.clear()
                     at = time.time()
-                    path = await self.save(camera, "motion", gap=False)
+                    path = await self.save(camera, why(), gap=False)
                     real = await self._real(camera, path) if path else None
                     w = _width(path) if path else 0
                     if w and (w <= SMALL or (last_w and w != last_w)):
@@ -286,7 +275,7 @@ class Snapshots:
                     if path and real is not None:
                         differs = await asyncio.to_thread(self.scores.differs, camera, path, at)
                         back = back + 1 if differs is False else 0
-                        if at - kept < WATCH_KEEP and back < 2:
+                        if at - kept < WATCH_KEEP and back < 2 and path.endswith("-motion.jpg"):
                             self._drop(camera, path)        # calm, and one was kept not long ago
                         else:
                             kept = at
@@ -294,14 +283,28 @@ class Snapshots:
                         break
                     continue
                 if k:
-                    await asyncio.sleep(max(0.0, start + k * every - loop.time()))
-                    if not ring and k > 1 and self.moving.get(camera) is not token:   # (the second is always taken:
-                        break                           # a camera may say "ended" after 2 s while someone is still walking up)
-                shots = [(time.time(), await self.save(camera, "motion", gap=not k))]
+                    try:                                # (the bell, or the sensor again: a picture at once)
+                        await asyncio.wait_for(poke.wait(), max(0.0, start + k * every - loop.time()))
+                    except asyncio.TimeoutError:
+                        pass
+                    poke.clear()
+                    mine = self.moving.get(camera) is token
+                    # an Apple camera's run ends with its sensor's movement (the second picture is always taken: a
+                    # camera may say "ended" after 2 s while someone is still walking up), a ring's a while after it
+                    if not ring and k > 1 and ((not mine and (camera in self.moving or not belled()))
+                                               or (mine and not belled() and not self.raw.get(camera))):
+                        break
+                first = await self.save(camera, why(), gap=not k and not belled())
+                for _ in range(5 if not k and belled() else 0):     # a ring always gets its picture: not taken only
+                    if first or camera not in self.busy:            # because another was being fetched just then
+                        break
+                    await asyncio.sleep(0.4)
+                    first = await self.save(camera, why(), gap=False)
+                shots = [(time.time(), first)]
                 if ring and EXTRA_AFTER and not extra and shots[0][1] and _width(shots[0][1]) > SMALL:
                     extra = True            # the first full-size picture of a Ring run often comes out half broken
                     await asyncio.sleep(EXTRA_AFTER)                    # (an incomplete first frame of the stream):
-                    shots.append((time.time(), await self.save(camera, "motion", gap=False)))   # another, right after
+                    shots.append((time.time(), await self.save(camera, why(), gap=False)))     # another, right after
                 for at, path in shots:
                     real = await self._real(camera, path) if path else None
                     if ring and real is not None and last_w > SMALL and 0 < _width(path) <= SMALL:
@@ -314,7 +317,7 @@ class Snapshots:
                         calm = 0 if near else calm + 1
                     if real is not None:
                         last_path, last_w = (path, at), _width(path) if ring else 0
-                        if linger and not real and calm and not seen_real:
+                        if linger and not real and calm and not seen_real and path.endswith("-motion.jpg"):
                             self._drop(camera, path)    # lingering for the sensor, and nothing to see
                 if every <= 0:
                     break
@@ -322,10 +325,11 @@ class Snapshots:
                 k = max(k + 1, int(elapsed / every) + 1)    # a slow camera: skip, don't bunch up
                 # (a Ring run goes on while its own sensor still says movement: it is on for 30 s and then deaf for
                 # about a minute, so ending sooner left that whole stretch unseen, e.g. a garage door opening)
-                linger = ring and calm >= QUIET and elapsed >= RING_MIN and bool(self.raw.get(camera))
+                over = ring and calm >= QUIET and elapsed >= RING_MIN and not belled()
+                linger = over and bool(self.raw.get(camera))
                 if linger and LINGER_EVERY > every:
                     k += round(LINGER_EVERY / every) - 1
-                if (ring and calm >= QUIET and elapsed >= RING_MIN and not self.raw.get(camera)) or k * every > limit:
+                if (over and not self.raw.get(camera)) or k * every > limit:
                     if ring and WATCH > 0 and seen_real and last_path and \
                             await asyncio.to_thread(self.scores.differs, camera, *last_path):
                         watch_until = loop.time() + WATCH

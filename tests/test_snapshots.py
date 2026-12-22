@@ -394,9 +394,9 @@ def test_a_full_day_makes_room_by_dropping_quiet_pictures(tmp_path):
     assert first and second and not any(os.path.exists(os.path.join(folder, day, n)) for n in names)
 
 
-def test_a_ring_keeps_taking_pictures_for_a_while(tmp_path, monkeypatch):
+def test_a_ring_is_a_run_of_pictures_judged_like_any_other(tmp_path, monkeypatch):
     from homekit_mqtt import snapshots
-    monkeypatch.setattr(snapshots, "BELL_AFTER", 2.0)
+    monkeypatch.setattr(snapshots, "BELL_AFTER", 2.5)
     s, sent, taken = _snaps(tmp_path, every=1, burst=10)
     s.triggers[(P, 7, 21)] = "bell"                    # (the test camera's sensor, as its bell)
     real = s.take
@@ -404,15 +404,22 @@ def test_a_ring_keeps_taking_pictures_for_a_while(tmp_path, monkeypatch):
     async def fresh(*a):
         return bytearray(await real(*a) + bytes([len(taken)]))
     s.take = fresh
+    judged = []
+
+    async def judge(camera, path):
+        judged.append(os.path.basename(path))
+        return len(judged) == 2                        # whoever rang walks into view in the second picture
+    s._real = judge
 
     async def go():
         s.on_values(P, {(7, 21): 0}, True)
-        await asyncio.sleep(2.6)
+        await asyncio.sleep(1.5)
+        assert "Home/Doorbell Cam" in s.clean_since                # a clean alert, from a bell picture
+        await asyncio.sleep(1.8)
     asyncio.run(go())
     day = os.path.join(tmp_path, "Home", "Doorbell Cam", time.strftime("%Y-%m-%d"))
-    assert len(taken) == 3 and not s.moving                    # at 0, 1 and 2 s; no motion run
-    assert all(json.loads(x[1])["reason"] == "bell" for x in sent if "$snapshot" in x[0])
-    assert all(n.endswith("-bell.jpg") for n in os.listdir(day))
+    assert len(taken) == 3 and not s.moving and not s.clean_since   # at 0, 1 and 2 s; over with the bell's time
+    assert len(judged) == 3 and all(n.endswith("-bell.jpg") for n in os.listdir(day))
 
 
 def _scripted(tmp_path, monkeypatch, verdicts, differs):
@@ -430,7 +437,7 @@ def _scripted(tmp_path, monkeypatch, verdicts, differs):
     os.makedirs(folder, exist_ok=True)
 
     async def save(camera, reason, gap=True):
-        p = os.path.join(folder, f"{len(pics):03d}.jpg")
+        p = os.path.join(folder, f"{len(pics):03d}-{reason}.jpg")
         open(p, "wb").write(JPEG)
         pics.append(p)
         return p
@@ -597,3 +604,22 @@ def test_a_calm_ring_run_lingers_slowly_for_its_sensor_and_keeps_nothing_of_it(t
         assert not s.moving
     asyncio.run(go())
     assert len(os.listdir(folder)) == 2                  # the lingering ones were not kept
+
+
+def test_a_ring_as_a_calm_run_ends_keeps_it_going_and_its_pictures_make_the_alert(tmp_path, monkeypatch):
+    # the gate, 22 Dec 21:00: the sensor ends, the bell rings in the same second, whoever rang shows 4 s later
+    from homekit_mqtt import snapshots
+    monkeypatch.setattr(snapshots, "BELL_AFTER", 1.5)
+    s, pics, clean, folder = _scripted(tmp_path, monkeypatch, {6: True}, lambda i: False)
+    s.triggers[(P, 7, 99)] = "bell"
+
+    async def go():
+        s.on_values(P, {(7, 21): True}, True)
+        await asyncio.sleep(0.5)                                # calm pictures at 0, 0.2, 0.4
+        s.on_values(P, {(7, 21): False}, True)
+        s.on_values(P, {(7, 99): 0}, True)                      # the bell: a picture at once, and on it goes
+        await asyncio.sleep(0.1)
+        assert len(pics) == 4 and pics[3].endswith("-bell.jpg")
+        await asyncio.sleep(0.9)
+        assert clean == [True]                                  # picture 6 (a bell picture) showed them
+    asyncio.run(go())
