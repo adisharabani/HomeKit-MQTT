@@ -422,6 +422,7 @@ def _scripted(tmp_path, monkeypatch, verdicts, differs):
     monkeypatch.setattr(snapshots, "QUIET", 2)
     monkeypatch.setattr(snapshots, "EXTRA_AFTER", 0)
     monkeypatch.setattr(snapshots, "WATCH_EVERY", 0)
+    monkeypatch.setattr(snapshots, "LINGER_EVERY", 0)
     s, sent, taken = _snaps(tmp_path, every=0.2, burst=20, min_gap=0)
     s.set_settings("Home/Doorbell Cam", {"kind": "ring"})
     pics, clean = [], []
@@ -580,3 +581,19 @@ def test_a_ring_gets_its_picture_even_while_a_motion_picture_is_fetched(tmp_path
         await asyncio.sleep(0.5)
         assert len(taken) == 1
     asyncio.run(go())
+
+
+def test_a_calm_ring_run_lingers_slowly_for_its_sensor_and_keeps_nothing_of_it(tmp_path, monkeypatch):
+    from homekit_mqtt import snapshots
+    s, pics, clean, folder = _scripted(tmp_path, monkeypatch, {}, lambda i: False)
+    monkeypatch.setattr(snapshots, "LINGER_EVERY", 0.6)
+
+    async def go():
+        s.on_values(P, {(7, 21): True}, True)
+        await asyncio.sleep(2.1)        # 0, 0.2 (calm: lingering from here), then 0.8, 1.4, 2.0 instead of every 0.2
+        assert s.moving and len(pics) == 5
+        s.on_values(P, {(7, 21): False}, True)
+        await asyncio.sleep(0.8)
+        assert not s.moving
+    asyncio.run(go())
+    assert len(os.listdir(folder)) == 2                  # the lingering ones were not kept

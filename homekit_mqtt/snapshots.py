@@ -68,6 +68,9 @@ PRUNE_EVERY = 3600.0
 RING_WINDOW, RING_MIN, QUIET = 65.0, 10.0, 3
 EXTRA_AFTER = 0.5        # seconds: a Ring run takes one more picture this soon after its first full-size one (0 = not)
 SMALL = 640              # …full-size = wider than this (a Ring camera first answers with its small cloud still)
+LINGER_EVERY = 4.0       # seconds between a Ring run's pictures once it is calm and only goes on because the sensor
+                         # still says movement (mostly street traffic); the calm ones of a run with nothing real
+                         # yet are not kept (about 290 sensor alerts a day at the gate: 15 pictures each was too many)
 CALM_SHARE = 0.5         # a run's picture counts as calm below this share of the real-change score only: a near miss
                          # (someone just stepping into the zone, 2.4 of 3) keeps the run going for the next picture
 WATCH = 300.0            # seconds: a Ring run that ends calm, but with something new still in view (a car that
@@ -253,6 +256,7 @@ class Snapshots:
         start, k, calm, last_real, extra = loop.time(), 0, 0, None, False
         seen_real, last_path, watching, watch_until, back, kept = False, None, False, 0.0, 0, 0.0
         last_w = 0                                      # the width of the last judged picture (Ring)
+        linger = False                                  # calm, going on only for the sensor's sake
         poke = self.poke[camera] = asyncio.Event()
         try:
             while True:
@@ -310,12 +314,17 @@ class Snapshots:
                         calm = 0 if near else calm + 1
                     if real is not None:
                         last_path, last_w = (path, at), _width(path) if ring else 0
+                        if linger and not real and calm and not seen_real:
+                            self._drop(camera, path)    # lingering for the sensor, and nothing to see
                 if every <= 0:
                     break
                 elapsed = loop.time() - start
                 k = max(k + 1, int(elapsed / every) + 1)    # a slow camera: skip, don't bunch up
                 # (a Ring run goes on while its own sensor still says movement: it is on for 30 s and then deaf for
                 # about a minute, so ending sooner left that whole stretch unseen, e.g. a garage door opening)
+                linger = ring and calm >= QUIET and elapsed >= RING_MIN and bool(self.raw.get(camera))
+                if linger and LINGER_EVERY > every:
+                    k += round(LINGER_EVERY / every) - 1
                 if (ring and calm >= QUIET and elapsed >= RING_MIN and not self.raw.get(camera)) or k * every > limit:
                     if ring and WATCH > 0 and seen_real and last_path and \
                             await asyncio.to_thread(self.scores.differs, camera, *last_path):
