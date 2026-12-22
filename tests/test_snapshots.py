@@ -548,3 +548,35 @@ def test_a_near_miss_is_not_calm(tmp_path, monkeypatch):
         await asyncio.sleep(0.8)
         assert clean[:1] == [True]           # without the near miss the run would have ended at picture 4
     asyncio.run(go())
+
+
+def test_watching_goes_on_after_a_sensor_run_that_showed_nothing(tmp_path, monkeypatch):
+    from homekit_mqtt import snapshots
+    monkeypatch.setattr(snapshots, "WATCH", 30.0)
+    s, pics, clean, folder = _scripted(tmp_path, monkeypatch, {0: True}, lambda i: True)
+
+    async def go():
+        s.on_values(P, {(7, 21): True}, True)
+        s.on_values(P, {(7, 21): False}, True)
+        await asyncio.sleep(1.0)
+        assert s.moving and clean == [True, False]              # watching
+        s.on_values(P, {(7, 21): True}, True)                   # the sensor, but the pictures show nothing
+        s.on_values(P, {(7, 21): False}, True)
+        await asyncio.sleep(1.5)
+        assert s.moving and clean == [True, False]              # still watching, no alert
+    asyncio.run(go())
+
+
+def test_a_ring_gets_its_picture_even_while_a_motion_picture_is_fetched(tmp_path):
+    s, sent, taken = _snaps(tmp_path)
+    s.triggers[(P, 7, 21)] = "bell"
+
+    async def go():
+        s.busy.add("Home/Doorbell Cam")
+        s.on_values(P, {(7, 21): 0}, True)
+        await asyncio.sleep(0.2)
+        assert taken == []
+        s.busy.discard("Home/Doorbell Cam")
+        await asyncio.sleep(0.5)
+        assert len(taken) == 1
+    asyncio.run(go())

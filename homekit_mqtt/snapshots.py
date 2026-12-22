@@ -220,7 +220,10 @@ class Snapshots:
         like the first), scored so the reader can pick the one that shows who rang (Jarvis: cameras.best_of)."""
         loop = asyncio.get_running_loop()
         start, every = loop.time(), self.cfg.every
-        await self.save(camera, "bell", gap=False)          # (a ring always gets its picture, however soon)
+        for _ in range(5):                                  # a ring always gets its picture, however soon:
+            if await self.save(camera, "bell", gap=False) or camera not in self.busy:
+                break                                       # (not taken only because a motion picture was being
+            await asyncio.sleep(0.4)                        # fetched just then: again in a moment)
         if every <= 0 or BELL_AFTER <= 0:
             return
         k = 1
@@ -248,7 +251,7 @@ class Snapshots:
         ring, every = st["kind"] == "ring", self.cfg.every
         limit = RING_WINDOW if ring else self.cfg.burst
         start, k, calm, last_real, extra = loop.time(), 0, 0, None, False
-        seen_real, last_path, watching, watch_start, back, kept = False, None, False, 0.0, 0, 0.0
+        seen_real, last_path, watching, watch_until, back, kept = False, None, False, 0.0, 0, 0.0
         last_w = 0                                      # the width of the last judged picture (Ring)
         poke = self.poke[camera] = asyncio.Event()
         try:
@@ -283,7 +286,7 @@ class Snapshots:
                             self._drop(camera, path)        # calm, and one was kept not long ago
                         else:
                             kept = at
-                    if back >= 2 or loop.time() - watch_start > WATCH:
+                    if back >= 2 or loop.time() > watch_until:
                         break
                     continue
                 if k:
@@ -316,12 +319,14 @@ class Snapshots:
                 if (ring and calm >= QUIET and elapsed >= RING_MIN and not self.raw.get(camera)) or k * every > limit:
                     if ring and WATCH > 0 and seen_real and last_path and \
                             await asyncio.to_thread(self.scores.differs, camera, *last_path):
-                        self._clean(camera, False, last_real + every if last_real else time.time())
-                        watching, watch_start, back, kept = True, loop.time(), 0, time.time()
-                        poke.clear()
+                        watch_until = loop.time() + WATCH
                         log.info("%s: calm, but something new is still in view: watching", camera)
-                        continue
-                    break
+                    elif loop.time() >= watch_until:
+                        break                   # (else: the sensor's run while watching showed nothing: the
+                    self._clean(camera, False, last_real + every if last_real else time.time())   # watch goes on)
+                    watching, back, kept = True, 0, time.time()
+                    poke.clear()
+                    continue
         finally:
             if self.poke.get(camera) is poke:
                 del self.poke[camera]
