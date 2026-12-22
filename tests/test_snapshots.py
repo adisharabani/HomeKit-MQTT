@@ -421,6 +421,7 @@ def _scripted(tmp_path, monkeypatch, verdicts, differs):
     monkeypatch.setattr(snapshots, "RING_MIN", 0.0)
     monkeypatch.setattr(snapshots, "QUIET", 2)
     monkeypatch.setattr(snapshots, "EXTRA_AFTER", 0)
+    monkeypatch.setattr(snapshots, "WATCH_EVERY", 0)
     s, sent, taken = _snaps(tmp_path, every=0.2, burst=20, min_gap=0)
     s.set_settings("Home/Doorbell Cam", {"kind": "ring"})
     pics, clean = [], []

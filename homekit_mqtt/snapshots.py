@@ -71,6 +71,7 @@ SMALL = 640              # …full-size = wider than this (a Ring camera first a
 WATCH = 300.0            # seconds: a Ring run that ends calm, but with something new still in view (a car that
                          # parked, its driver not out yet), is watched this long more: a picture every `every` s,
                          # the alert off; real movement in one, or the camera's own sensor, starts the alert again
+WATCH_EVERY = 6.0        # …a picture this often at most while watching (an idle Ring camera's still changes every 20-30 s)
 WATCH_KEEP = 30.0        # …of the calm pictures while watching only one this often is kept (the rest showed nothing)
 BELL_AFTER = 16.0        # seconds: after a ring, a picture every `every` s this long (whoever rang walks into view;
                          # the one taken as it rings often shows the scene from a moment before, without them)
@@ -237,7 +238,9 @@ class Snapshots:
         A Ring camera's run that saw real movement and ends with the scene still unlike the settled one (a car
         that parked) goes on watching: the alert ends, a picture every `every` seconds for WATCH seconds, and
         whichever comes first, a picture with real movement or the camera's own sensor, makes it a run again at
-        once (the alert back on with the picture). It stops when the scene is back as it was, or WATCH is up."""
+        once (the alert back on with the picture). It stops when the scene is back as it was, or WATCH is up.
+        Only live (full-size) pictures are judged while watching: once the live stream has ended, the camera's
+        small cloud still is frozen and then jumps, so then its own sensor is what tells."""
         loop, st = asyncio.get_running_loop(), self.settings(camera)
         ring, every = st["kind"] == "ring", self.cfg.every
         limit = RING_WINDOW if ring else self.cfg.burst
@@ -249,7 +252,7 @@ class Snapshots:
             while True:
                 if watching:
                     try:
-                        await asyncio.wait_for(poke.wait(), every)
+                        await asyncio.wait_for(poke.wait(), max(every, WATCH_EVERY))
                     except asyncio.TimeoutError:
                         pass
                     poked = poke.is_set()
@@ -258,8 +261,10 @@ class Snapshots:
                     path = await self.save(camera, "motion", gap=False)
                     real = await self._real(camera, path) if path else None
                     w = _width(path) if path else 0
-                    if w and last_w and w != last_w:    # a Ring camera's live stream ended: its small cloud still
-                        real = None                     # now, unlike the last full-size picture but no movement
+                    if w and (w <= SMALL or (last_w and w != last_w)):
+                        real = None     # a Ring camera's small cloud still (its live stream has ended): it is
+                                        # frozen for 20-30 s and then jumps, light and leaf shadows and all, so
+                                        # it tells nothing about movement; only its own sensor does then
                     last_w = w or last_w
                     if real or poked:           # movement: a run again, from now
                         watching, start, k, calm, seen_real = False, loop.time(), 1, 0, bool(real)
