@@ -528,3 +528,23 @@ def test_a_ring_run_goes_on_while_its_sensor_says_movement(tmp_path, monkeypatch
         await asyncio.sleep(0.6)
         assert not s.moving and clean == []                  # sensor off and calm: over, and no alert
     asyncio.run(go())
+
+
+def test_a_near_miss_is_not_calm(tmp_path, monkeypatch):
+    # someone stepping into the zone: 2.4 of 3 just as the sensor ends; the next picture shows them (real)
+    s, pics, clean, folder = _scripted(tmp_path, monkeypatch, {5: True}, lambda i: True)
+    scores = {0: 0.0, 1: 0.0, 2: 0.5, 3: 0.5, 4: 2.4}
+    real = s._real
+
+    async def scored(camera, path):
+        s.last_score[camera] = scores.get(pics.index(path), 0.0)
+        return await real(camera, path)
+    s._real = scored
+
+    async def go():
+        s.on_values(P, {(7, 21): True}, True)
+        await asyncio.sleep(0.7)
+        s.on_values(P, {(7, 21): False}, True)                  # the sensor ends just before picture 4 (0.8 s)
+        await asyncio.sleep(0.8)
+        assert clean[:1] == [True]           # without the near miss the run would have ended at picture 4
+    asyncio.run(go())

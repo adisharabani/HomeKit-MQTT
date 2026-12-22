@@ -57,7 +57,7 @@ import time
 from dataclasses import dataclass
 from typing import Awaitable, Callable
 
-from .camscore import RUN_GAP, SHOT, Scores
+from .camscore import RUN_GAP, SHOT, Scores, threshold
 from .layout import Accessory
 
 log = logging.getLogger("homekit_mqtt.snapshots")
@@ -68,6 +68,8 @@ PRUNE_EVERY = 3600.0
 RING_WINDOW, RING_MIN, QUIET = 65.0, 10.0, 3
 EXTRA_AFTER = 0.5        # seconds: a Ring run takes one more picture this soon after its first full-size one (0 = not)
 SMALL = 640              # …full-size = wider than this (a Ring camera first answers with its small cloud still)
+CALM_SHARE = 0.5         # a run's picture counts as calm below this share of the real-change score only: a near miss
+                         # (someone just stepping into the zone, 2.4 of 3) keeps the run going for the next picture
 WATCH = 300.0            # seconds: a Ring run that ends calm, but with something new still in view (a car that
                          # parked, its driver not out yet), is watched this long more: a picture every `every` s,
                          # the alert off; real movement in one, or the camera's own sensor, starts the alert again
@@ -133,6 +135,7 @@ class Snapshots:
         self.room_at: dict[str, float] = {}                  # camera → when room was last made in its full day
         self.same: dict[str, int] = {}                       # camera → its last saved picture (a hash): a repeat isn't kept
         self.moving: dict[str, object] = {}                  # camera → the run of pictures of its movement now (a token)
+        self.last_score: dict[str, float] = {}               # camera → the change score of its last judged picture
         self.poke: dict[str, asyncio.Event] = {}              # camera → set when its sensor says movement during a run
         self.motion_out: Callable[[str, int, int, object], None] | None = None   # a camera's Motion Detected, to publish
         self.motion_key: dict[str, tuple[str, int, int]] = {}                     # camera → its Motion Detected
@@ -294,11 +297,14 @@ class Snapshots:
                     shots.append((time.time(), await self.save(camera, "motion", gap=False)))   # another, right after
                 for at, path in shots:
                     real = await self._real(camera, path) if path else None
+                    if ring and real is not None and last_w > SMALL and 0 < _width(path) <= SMALL:
+                        real = None     # the live stream ended mid-run: the small still is no verdict either way
                     if real:
                         calm, last_real, seen_real = 0, at, True
                         self._clean(camera, True, at)
                     elif real is not None:      # (None: not judged, e.g. a broken picture: neither change nor calm)
-                        calm += 1
+                        near = self.last_score.pop(camera, 0.0) >= CALM_SHARE * threshold(st.get("sensitivity", 5))
+                        calm = 0 if near else calm + 1
                     if real is not None:
                         last_path, last_w = (path, at), _width(path) if ring else 0
                 if every <= 0:
@@ -342,6 +348,8 @@ class Snapshots:
             await asyncio.to_thread(self.scores.update, camera)
             day, name = path.split(os.sep)[-2:]
             score, real = self.scores.verdict(camera, day, name)
+            if score is not None:
+                self.last_score[camera] = score
             return None if score is None else real
         except Exception:
             log.exception("%s: scoring failed", camera)
