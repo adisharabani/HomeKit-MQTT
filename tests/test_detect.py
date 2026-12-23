@@ -79,3 +79,14 @@ def test_the_model_runs_when_it_is_here(tmp_path):
     open(f, "wb").write(_scene(False))
     assert detect.ready() and detect.found(f) == []                  # grey boxes: nothing it knows
     assert detect.found(str(tmp_path / "none.jpg")) is None
+
+
+def test_a_less_sure_person_counts_when_upright_and_the_picture_changed_too():
+    tal = ["person", 0.38, 0.768, 0.743, 0.093, 0.497]             # the gate, 23 Dec 2026 17:53, infrared, at the edge
+    assert detect.hit([tal], None, None, 0.6) == ""                 # alone: what a shadow gets
+    assert detect.hit([tal], None, None, 0.6, changed=True).startswith("person 0.38")
+    assert detect.hit([["person", 0.3, 0.5, 0.5, 0.1, 0.5]], None, None, 0.6, changed=True) == ""      # too unsure
+    assert detect.hit([["person", 0.35, 0.3, 0.6, 0.452, 0.541]], None, None, 0.6, changed=True) == ""  # a sun patch: wide
+    assert detect.hit([["person", 0.4, 0.5, 0.5, 0.5, 0.986]], None, None, 0.6, changed=True) == ""     # half the frame
+    assert detect.hit([SHADOW], None, None, 0.6, changed=True) == ""
+    assert detect.hit([["car", 0.4, 0.5, 0.5, 0.1, 0.4]], [], None, 0.6, changed=True) == ""            # people only

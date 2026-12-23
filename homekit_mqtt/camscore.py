@@ -22,7 +22,8 @@ Scores are worked out once, in the order the pictures were taken, and kept per c
     <dir>/<Room>/<Accessory>/<YYYY-MM-DD>.scores.json     {"version", "scores": {"<HHMMSS>-<why>.jpg": [score, real]}}
 
 A camera with "detect" on in its settings is not judged by the change score at all: a picture is a real change
-when the object detector (detect.py) finds a person in the zone, or a vehicle or pet that wasn't just there. The
+when the object detector (detect.py) finds a person in the zone (one it is less sure of counts too when it stands
+upright and the change score agrees that the picture changed), or a vehicle or pet that wasn't just there. The
 sun moves shadows, lights walls and hides behind clouds, and no comparison of two pictures tells that from someone
 walking in; what a picture shows doesn't depend on the light. The change score is still worked out and noted, with
 what the comparison would have said, next to what was found:
@@ -285,7 +286,8 @@ class Scores:
                         found = self.found(os.path.join(folder, d, n))
                     if found is not None:
                         self.seen[(camera, d)][n] = [real, found]
-                        real = bool(detect.hit(found, self.before.get(camera), zone, least))
+                        changed = real or (score is not None and score >= sc.real / 2)     # (at least a little)
+                        real = bool(detect.hit(found, self.before.get(camera), zone, least, changed))
                         self.before[camera] = found
                 self._day(camera, d)[n] = [score, real]
                 dirty.add(d)

@@ -123,13 +123,26 @@ def _inside(d: list, zone: list[bool] | None) -> bool:
     return zone[int(y * CH) * CW + int(x * CW)]
 
 
-def hit(now: list[list] | None, before: list[list] | None, zone: list[bool] | None, least: float) -> str:
+WEAK, UPRIGHT = 0.25, 1.5   # a person the detector is up to WEAK less sure of than `least` still counts when the
+                            # box is upright (this many times as high as wide, in a 16:9 picture) and the picture changed
+
+
+def hit(now: list[list] | None, before: list[list] | None, zone: list[bool] | None, least: float,
+        changed: bool = False) -> str:
     """Does what the picture shows make an alert? "" or what does ("person 0.86").
+
+    `changed`: the picture also differs from the one before it, at least a little (the change score). Someone at
+    the edge of the picture or in infrared light gets 0.35–0.5 (Tal walking in at dusk, 0.38, 23 Dec 2026), which
+    alone is what a sun patch gets. Told apart on two days of the gate's pictures: the sun patches and the blobs
+    are wide (0.45 × 0.54 of the picture, half the frame), someone walking is upright; and a changed picture with it.
 
     A person in the zone always does (someone waiting at the gate stands still). A vehicle or a pet only when it
     wasn't just there in the picture before this one (`before`: a parked car is in every picture; None, nothing
     to tell by: it doesn't count)."""
     for what, conf, *box in now or []:
+        if what == "person" and changed and least - WEAK <= conf < least and len(box) >= 4 and box[2] > 0 \
+                and box[3] * 9 >= UPRIGHT * box[2] * 16 and _inside([what, conf, *box], zone):
+            return f"{what} {conf} (upright, and the picture changed)"
         if conf < least or not _inside([what, conf, *box], zone):
             continue
         if what == "person":
