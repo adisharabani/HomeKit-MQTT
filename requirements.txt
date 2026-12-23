@@ -2,3 +2,5 @@ aiohomekit>=4.0.1
 aiomqtt>=2
 PyYAML>=6
 pillow>=10
+numpy>=1.26
+onnxruntime>=1.17   # the object detector (detect.py); without it cameras go by their change scores

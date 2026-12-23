@@ -31,7 +31,11 @@ a real change:
         the sensor goes on.
 
     <dir>/<Room>/<Accessory>/<YYYY-MM-DD>.alerts.json     {"raw": [[start, seconds], …], "clean": [[start, seconds], …]}
-    <dir>/settings.json                                   per camera: {"clean", "kind", "sensitivity", "zone"}
+    <dir>/settings.json                                   per camera: {"clean", "kind", "sensitivity", "zone", "detect"}
+
+A camera with "detect" on is judged by what its pictures show, not by how they changed: a real change is a person
+in the zone (or a vehicle or pet that just came), found by a small object detector that runs here (detect.py). For a
+camera in the sun, where shadows and light change the picture all day (the gate).
     <prefix>$snapshot/<Room>/<Accessory>/settings/set     (payload: JSON, the settings to change), then
     <prefix>$snapshot/<Room>/<Accessory>/settings         {"ok", "settings"}
 
@@ -82,7 +86,7 @@ WATCH_EVERY = 6.0        # …a picture this often at most while watching (an id
 WATCH_KEEP = 30.0        # …of the calm pictures while watching only one this often is kept (the rest showed nothing)
 BELL_AFTER = 16.0        # seconds: after a ring, a picture every `every` s this long (whoever rang walks into view;
                          # the one taken as it rings often shows the scene from a moment before, without them)
-SETTINGS = {"clean": True, "kind": "apple", "sensitivity": 5, "zone": []}
+SETTINGS = {"clean": True, "kind": "apple", "sensitivity": 5, "zone": [], "detect": False}
 GONE = ("min_seconds",)  # settings of before: taken (and dropped) without a word
 ROOM_EVERY, ROOM_AFTER = 300.0, 120.0   # a full day: look for quiet pictures to drop this often, those older than this
 
@@ -365,10 +369,10 @@ class Snapshots:
         try:
             await asyncio.to_thread(self.scores.update, camera)
             day, name = path.split(os.sep)[-2:]
-            score, real = self.scores.verdict(camera, day, name)
+            score, real, judged = self.scores.verdict(camera, day, name)
             if score is not None:
                 self.last_score[camera] = score
-            return None if score is None else real
+            return real if judged else None
         except Exception:
             log.exception("%s: scoring failed", camera)
             return False
@@ -434,6 +438,8 @@ class Snapshots:
             raise ValueError("settings: " + ", ".join(SETTINGS))
         if "clean" in new:
             st["clean"] = bool(new["clean"])
+        if "detect" in new:
+            st["detect"] = bool(new["detect"])
         if "kind" in new:
             if new["kind"] not in ("ring", "apple"):
                 raise ValueError("kind: ring or apple")
@@ -452,7 +458,7 @@ class Snapshots:
         old = self.settings(camera)
         self.all_settings[camera] = st
         self._write(os.path.join(self.root, "settings.json"), json.dumps(self.all_settings, indent=1).encode())
-        if (old["zone"], old["sensitivity"]) != (st["zone"], st["sensitivity"]):
+        if (old["zone"], old["sensitivity"]) != (st["zone"], st["sensitivity"]):     # ("detect": from the next picture on)
             self.scores.reset(camera)
         if old["clean"] != st["clean"]:
             self._say(camera)

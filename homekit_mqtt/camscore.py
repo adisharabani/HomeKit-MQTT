@@ -21,7 +21,19 @@ Scores are worked out once, in the order the pictures were taken, and kept per c
 
     <dir>/<Room>/<Accessory>/<YYYY-MM-DD>.scores.json     {"version", "scores": {"<HHMMSS>-<why>.jpg": [score, real]}}
 
-Scores.update() scores what is new; Scores.reset() (the zone or the sensitivity changed) scores a camera again."""
+A camera with "detect" on in its settings is not judged by the change score at all: a picture is a real change
+when the object detector (detect.py) finds a person in the zone, or a vehicle or pet that wasn't just there. The
+sun moves shadows, lights walls and hides behind clouds, and no comparison of two pictures tells that from someone
+walking in; what a picture shows doesn't depend on the light. The change score is still worked out and noted, with
+what the comparison would have said, next to what was found:
+
+    … "seen": {"<HHMMSS>-<why>.jpg": [would the change score have called it real, [[what, confidence, x, y, w, h], …]]}
+
+("scores" keeps its two values, so whoever reads it needs to know nothing of this.) No detector (detect.ready()):
+the change score judges, as without "detect".
+
+Scores.update() scores what is new; Scores.reset() (the zone or the sensitivity changed) scores a camera again
+(what the detector found is kept: only the verdicts are worked out again)."""
 
 from __future__ import annotations
 
@@ -31,12 +43,16 @@ import re
 import threading
 import time
 
+from . import detect
+
 W, H, CW, CH = 160, 90, 20, 15
 FLOOR, TIMES, MEMORY = 10, 2.0, 40     # a cell changed: by FLOOR at least, and TIMES what it usually does (+3)
 USUAL = 0.7                            # …"usually": in most of the last pairs (people coming and going for a while are not flicker)
 RUN_GAP = 20.0                         # seconds between two pictures from which the later one starts a new run
 STALE = 1800.0                         # a settled scene older than this judges nothing
 VERSION = 4                            # of the way of scoring: another one scores everything again
+DETECT_BACK = 600.0                    # seconds: the detector looks at pictures no older than this (scoring a camera
+                                       # again must not hold up its alerts for the minutes a week of pictures takes)
 BROKEN_ROWS, BROKEN_SAME, BROKEN_ACROSS = 0.025, 1.0, 2.0   # broken(): see there
 SHOT = re.compile(r"^(\d\d)(\d\d)(\d\d)-(motion|bell|request)\.jpg$")
 DAY = re.compile(r"^\d{4}-\d\d-\d\d$")
@@ -117,6 +133,7 @@ class Scorer:
         self.ref = None                  # the settled scene
         self.ref_t = 0.0
         self.seen: list[bytes] = []      # the last pairs' cells: what each cell usually does
+        self.skipped = False             # the last picture given was left out (broken, or not a picture)
 
     def _share(self, c: bytes) -> float:
         if len(self.seen) >= 6:
@@ -140,12 +157,14 @@ class Scorer:
 
     def score(self, file: str, t: float = 0.0) -> tuple[float | None, bool]:
         """(score, real change) of the picture taken at `t`."""
+        self.skipped = True
         try:
             if broken(file):            # streaks: it is skipped, like one that isn't a picture
                 return None, False
             sig = signature(file)
         except Exception:               # not a picture (cut short as it was written): it is skipped
             return None, False
+        self.skipped = False
         prev, prev_t = self.prev, self.prev_t
         self.prev, self.prev_t = sig, t
         if prev is None:
@@ -171,6 +190,9 @@ class Scores:
         self.root, self.settings = root, settings      # settings(camera) -> {"sensitivity", "zone"}
         self.lock = threading.Lock()
         self.days: dict[tuple[str, str], dict] = {}     # (camera, day) -> {name: [score, real change]}
+        self.seen: dict[tuple[str, str], dict] = {}     # (camera, day) -> {name: [the change score's verdict, found]}
+        self.before: dict[str, list | None] = {}        # camera -> what the detector found in its picture before
+        self.found = detect.found                       # (file) -> what the picture shows
         self.scorers: dict[str, Scorer] = {}
         self.ok: bool | None = None                      # is Pillow here
 
@@ -184,15 +206,20 @@ class Scores:
                 with open(self._file(camera, day)) as f:
                     d = json.load(f)
                 self.days[key] = d["scores"] if d.get("version") == VERSION else {}
+                self.seen.setdefault(key, d.get("seen") if isinstance(d.get("seen"), dict) else {})
             except (OSError, ValueError, KeyError, AttributeError):
                 self.days[key] = {}
+            self.seen.setdefault(key, {})
         return self.days[key]
 
     def _save(self, camera: str, day: str) -> None:
         path = self._file(camera, day)
         fd = os.open(path + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
         with os.fdopen(fd, "w") as f:
-            json.dump({"version": VERSION, "scores": self.days[(camera, day)]}, f, separators=(",", ":"))
+            d = {"version": VERSION, "scores": self.days[(camera, day)]}
+            if self.seen.get((camera, day)):
+                d["seen"] = self.seen[(camera, day)]
+            json.dump(d, f, separators=(",", ":"))
         os.replace(path + ".new", path)
 
     def _camera_days(self, camera: str) -> list[str]:
@@ -239,9 +266,28 @@ class Scores:
                 before = [(d, n) for d in days if d <= first[0] for n in self._pictures(camera, d) if (d, n) < first]
                 for d, n in before[-(MEMORY + 1):]:
                     sc.score(os.path.join(folder, d, n), self._time(d, n))
+                    self._day(camera, d)
+                    self.before[camera] = (self.seen[(camera, d)].get(n) or [None, None])[1]
             sc, dirty = self.scorers[camera], set()
+            st = self.settings(camera) or {}
+            look = bool(st.get("detect")) and detect.ready()
+            least, zone = detect.least(st.get("sensitivity", 5)), zone_cells(st.get("zone"))
             for d, n in todo[:most]:
-                self._day(camera, d)[n] = list(sc.score(os.path.join(folder, d, n), self._time(d, n)))
+                score, real = sc.score(os.path.join(folder, d, n), self._time(d, n))
+                if look:
+                    self._day(camera, d)
+                    old = self.seen[(camera, d)].get(n)
+                    if old is not None:                 # looked at before (scored again): only the verdict is new
+                        found = old[1]
+                    elif sc.skipped or time.time() - self._time(d, n) > DETECT_BACK:
+                        found = None    # broken: not judged; an old one never looked at: the change score's verdict stays
+                    else:
+                        found = self.found(os.path.join(folder, d, n))
+                    if found is not None:
+                        self.seen[(camera, d)][n] = [real, found]
+                        real = bool(detect.hit(found, self.before.get(camera), zone, least))
+                        self.before[camera] = found
+                self._day(camera, d)[n] = [score, real]
                 dirty.add(d)
                 done += 1
             for d in dirty:
@@ -251,6 +297,7 @@ class Scores:
                     pass
             for (c, d) in [k for k in self.days if k[0] == camera and k[1] not in days]:   # days that were dropped
                 del self.days[(c, d)]
+                self.seen.pop((c, d), None)
                 try:
                     os.remove(self._file(c, d))
                 except OSError:
@@ -268,18 +315,26 @@ class Scores:
             sc = self.scorers.get(camera)
             return sc.differs(file, t) if sc else None
 
-    def verdict(self, camera: str, day: str, name: str) -> tuple[float | None, bool]:
+    def verdict(self, camera: str, day: str, name: str) -> tuple[float | None, bool, bool]:
+        """(change score, real change, was it judged) of a scored picture. Not judged: broken, or the first one
+        ever with nothing to compare it with (a picture the detector looked at is always judged)."""
         with self.lock:
             got = self._day(camera, day).get(name)
-        return (got[0], bool(got[1])) if got else (None, False)
+            looked = name in self.seen.get((camera, day), {})
+        return (got[0], bool(got[1]), got[0] is not None or looked) if got else (None, False, False)
 
     def reset(self, camera: str) -> None:
         """Forget the camera's scores (its zone or sensitivity changed): update() works them out again."""
         with self.lock:
             self.scorers.pop(camera, None)
+            self.before.pop(camera, None)
             for d in self._camera_days(camera):
+                self._day(camera, d)                    # (what the detector found is kept, and saved again)
                 self.days[(camera, d)] = {}
                 try:
-                    os.remove(self._file(camera, d))
+                    if self.seen.get((camera, d)):
+                        self._save(camera, d)
+                    else:
+                        os.remove(self._file(camera, d))
                 except OSError:
                     pass
