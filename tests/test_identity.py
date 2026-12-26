@@ -89,7 +89,7 @@ def test_paired_accessory_without_a_key_reads_homebridge_again(tmp_path, caplog)
     grill, stray, skipped = "0e:b2:65:cb:fe:52", "0e:00:00:00:00:01", "0e:00:00:00:00:09"
     calls = []
     real = hap.add_homebridge
-    hap.add_homebridge = lambda i, d: calls.append(1) or real(i, d)
+    hap.add_homebridge = lambda i, d, p: calls.append(1) or real(i, d, p)
     try:
         dev = lambda sf: NS(name="Ninja Grill B6E0", model="homebridge", status_flags=sf)
         home.check_unkeyed({grill: dev(1)}, 0)                  # not in Home yet: nothing to read
@@ -109,3 +109,61 @@ def test_paired_accessory_without_a_key_reads_homebridge_again(tmp_path, caplog)
         assert len(warnings) == 1 and stray in warnings[0] and "Homebridge" in warnings[0]
     finally:
         hap.add_homebridge = real
+
+
+def test_key_helper_passes_on_only_the_public_part(tmp_path):
+    import subprocess, sys
+    from homekit_mqtt import hbkeys
+    _hb_file(tmp_path, "0EB265CBFE52", {"AA-BB": PUB.upper()})
+    _hb_file(tmp_path, "0E8135F70BCA", {"AA-BB": PUB}, pub="cd" * 64)          # a private key in the wrong place
+    (tmp_path / "AccessoryInfo.0E2C7F3CC5A1.json").write_text('{"signSk": "' + "cd" * 64)
+    out = subprocess.run([sys.executable, "-I", hbkeys.__file__, str(tmp_path)], capture_output=True, text=True, check=True)
+    assert json.loads(out.stdout) == {
+        "bridges": {"0EB265CBFE52": {"signPk": ACC, "pairedClients": {"AA-BB": PUB}}},
+        "problems": ["AccessoryInfo.0E2C7F3CC5A1.json: not understood", "AccessoryInfo.0E8135F70BCA.json: not understood"]}
+    assert "cdcd" not in out.stdout + out.stderr
+
+
+def test_keys_through_the_helpers_socket(tmp_path):
+    import socket, threading
+    from homekit_mqtt import hbkeys
+    _hb_file(tmp_path, "0EB265CBFE52", {"AA-BB": PUB})
+    path = str(tmp_path / "keys.sock")
+    ident = I.Identity([I.Controller("AA-BB", PUB, PRIV)], {}, {})
+    problems = []
+    assert I.add_homebridge(ident, [path], problems) == ([], [])                  # the helper isn't there
+    assert len(problems) == 1 and path in problems[0]
+    srv = socket.socket(socket.AF_UNIX)
+    srv.bind(path)
+    srv.listen()
+
+    def serve():
+        c, _ = srv.accept()
+        with c:
+            c.sendall(json.dumps(hbkeys.read(str(tmp_path))).encode())
+    t = threading.Thread(target=serve)
+    t.start()
+    problems = []
+    assert I.add_homebridge(ident, [path], problems) == (["0E:B2:65:CB:FE:52"], []) and problems == []
+    t.join()
+    srv.close()
+
+
+def test_unreadable_pairing_file_is_said_so(tmp_path, monkeypatch, caplog):
+    import builtins
+    from types import SimpleNamespace as NS
+    from homekit_mqtt import config, hap
+    _hb_file(tmp_path, "0EB265CBFE52", {"AA-BB": PUB})
+    real = builtins.open
+
+    def refuse(p, *a, **k):
+        if "AccessoryInfo" in str(p):
+            raise PermissionError(13, "Permission denied")
+        return real(p, *a, **k)
+    monkeypatch.setattr(builtins, "open", refuse)
+    home = hap.Home(I.Identity([I.Controller("AA-BB", PUB, PRIV)], {}, {}), config.parse({"homebridge": str(tmp_path)}),
+                    on_listing=None, on_values=None, on_reachable=None)
+    grill = {"0e:b2:65:cb:fe:52": NS(name="Ninja Grill", model="homebridge", status_flags=0)}
+    home.check_unkeyed(grill, 0)
+    home.check_unkeyed(grill, 400)
+    assert "AccessoryInfo.0EB265CBFE52.json: permission denied" in caplog.text

@@ -349,7 +349,10 @@ def main(argv: list[str] | None = None) -> int:
     except identity_mod.IdentityError as e:
         return _fail(str(e))
     if cfg.homebridge:
-        added, differ = identity_mod.add_homebridge(identity, cfg.homebridge)
+        problems: list[str] = []
+        added, differ = identity_mod.add_homebridge(identity, cfg.homebridge, problems)
+        if problems:
+            log.warning("Homebridge: couldn't read all its pairing files: %s", identity_mod.problems_text(problems))
         if added:
             log.info("Homebridge: %d bridge key%s taken from its pairing files: %s", len(added),
                      "" if len(added) == 1 else "s", ", ".join(added))

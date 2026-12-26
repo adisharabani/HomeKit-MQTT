@@ -1,0 +1,22 @@
+# Installed by infra/install.sh, which fills in @USER@ (the owner of Homebridge's files) and @FOLDER@.
+# Prints the public part of Homebridge's pairing files to whoever connected (homekit_mqtt/hbkeys.py).
+[Unit]
+Description=Public keys of Homebridge's bridges, for homekit-mqtt
+CollectMode=inactive-or-failed
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I /opt/homekit-mqtt/app/homekit_mqtt/hbkeys.py @FOLDER@
+User=@USER@
+StandardInput=null
+StandardOutput=socket
+StandardError=journal
+RuntimeMaxSec=20
+NoNewPrivileges=true
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+PrivateNetwork=true
+RestrictAddressFamilies=AF_UNIX

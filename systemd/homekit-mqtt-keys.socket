@@ -1,0 +1,14 @@
+# Installed by infra/install.sh when Homebridge runs on this machine. Only homekit-mqtt may connect.
+[Unit]
+Description=Public keys of Homebridge's bridges, for homekit-mqtt
+
+[Socket]
+ListenStream=/run/homekit-mqtt-keys.sock
+SocketUser=homekit-mqtt
+SocketGroup=homekit-mqtt
+SocketMode=0600
+Accept=yes
+MaxConnections=4
+
+[Install]
+WantedBy=sockets.target

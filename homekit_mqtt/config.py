@@ -39,7 +39,7 @@ class Config:
     skip: list[str] = field(default_factory=list)
     scenes: dict[str, dict[str, object]] = field(default_factory=dict)
     snapshots: SnapshotConfig = field(default_factory=SnapshotConfig)
-    homebridge: list[str] = field(default_factory=list)   # Homebridge persist folders to take bridge keys from
+    homebridge: list[str] = field(default_factory=list)   # where to take Homebridge's bridge keys from: persist folders, or the key helper's socket
     log_level: str = "INFO"
 
     @property
@@ -72,7 +72,7 @@ def _folders(v) -> list[str]:
     if isinstance(v, str):
         v = [v]
     if not isinstance(v, list) or not all(isinstance(x, str) and x.strip() for x in v):
-        raise ConfigError("homebridge: expected a folder (or a list of them)")
+        raise ConfigError("homebridge: expected a folder or a socket (or a list of them)")
     return [x.strip() for x in v]
 
 

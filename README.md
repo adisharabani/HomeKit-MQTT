@@ -109,12 +109,18 @@ user on the machine can read. The private key is never printed or logged.
 
 ### Homebridge bridges, automatically
 
-When Homebridge runs on the same machine, point `homebridge:` at its `persist` folder and the service
-reads the bridges' own pairing files (`AccessoryInfo.<id>.json`): every bridge or child bridge whose
+When Homebridge runs on the same machine, set `homebridge: /run/homekit-mqtt-keys.sock` and the service
+takes the keys from the bridges' own pairing files (`AccessoryInfo.<id>.json`): every bridge or child bridge whose
 pairing list holds one of your controllers *with the same public key* is added, with its public key
 (never its private one). It reads them at start, and again whenever an accessory that is paired with a
 home shows up on the network without a key (retrying for 5 minutes, then a warning in the log), so a
 new child bridge, once added to Home, connects within seconds and without a restart. The identity file wins if the two disagree about a key (logged).
+
+Homebridge (since hap-nodejs 2.4) keeps those files private to its own user, because they also hold the
+bridges' private keys. So `infra/install.sh` sets up a small helper: a local socket only this service may
+open, where systemd runs `homekit_mqtt/hbkeys.py` as Homebridge's user for each connection. It passes on the
+ids, public keys and pairing lists, never the private keys, and needs nothing opened up. `homebridge:` may
+also be the `persist` folder itself, when the service can read it. Whatever couldn't be read is named in the log.
 
 ## Install
 

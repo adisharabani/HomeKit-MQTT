@@ -7,6 +7,8 @@
 #   - a Python venv in /opt/homekit-mqtt/venv, code copied to /opt/homekit-mqtt/app
 #   - /etc/homekit-mqtt.yaml (from config.example.yaml the first time; holds the broker login, 640)
 #   - /etc/homekit-mqtt/ (750) for the identity file, /var/lib/homekit-mqtt/ for the layout
+#   - if Homebridge runs here (HOMEBRIDGE_DIR, default /var/lib/homebridge/persist): the key helper, a socket
+#     where homekit-mqtt gets the public part of its pairing files (they are private to Homebridge's user)
 #   - the systemd service, enabled; (re)started only once an identity file is in place
 set -euo pipefail
 
@@ -55,7 +57,20 @@ sudo chmod 640 "$CONF"
 
 echo "== service"
 sudo install -m 644 "$REPO/systemd/homekit-mqtt.service" /etc/systemd/system/homekit-mqtt.service
+HB="${HOMEBRIDGE_DIR:-/var/lib/homebridge/persist}"
+if sudo test -d "$HB"; then
+  sudo install -m 644 "$REPO/systemd/homekit-mqtt-keys.socket" /etc/systemd/system/homekit-mqtt-keys.socket
+  sed -e "s|@USER@|$(sudo stat -c %U "$HB")|" -e "s|@FOLDER@|$HB|" "$REPO/systemd/homekit-mqtt-keys@.service" \
+    | sudo tee /etc/systemd/system/homekit-mqtt-keys@.service >/dev/null
+  sudo chmod 644 /etc/systemd/system/homekit-mqtt-keys@.service
+fi
 sudo systemctl daemon-reload
+if sudo test -d "$HB"; then
+  sudo systemctl enable -q homekit-mqtt-keys.socket
+  sudo systemctl restart homekit-mqtt-keys.socket
+  sudo grep -q '^homebridge: */run/homekit-mqtt-keys.sock' "$CONF" || \
+    echo "   to use Homebridge's keys, put in $CONF:  homebridge: /run/homekit-mqtt-keys.sock"
+fi
 sudo systemctl enable -q homekit-mqtt
 if sudo test -f "$KEYS/identity.json"; then
   sudo chown root:"$SVC_USER" "$KEYS/identity.json"

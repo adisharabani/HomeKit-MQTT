@@ -33,7 +33,7 @@ from zeroconf import ServiceStateChange
 from zeroconf.asyncio import AsyncServiceBrowser, AsyncServiceInfo, AsyncZeroconf
 
 from .config import Config
-from .identity import Controller, Identity, add_homebridge
+from .identity import Controller, Identity, add_homebridge, problems_text
 from .layout import Accessory, Char, parse_accessories
 
 log = logging.getLogger("homekit_mqtt.hap")
@@ -102,6 +102,7 @@ class Home:
         self._unkeyed: dict[str, float] = {}       # paired accessory without a key → when we first saw it
         self._unkeyed_warned: set[str] = set()
         self._key_scan = float("-inf")             # when Homebridge's pairing files were last read
+        self._key_problems: list[str] = []         # what couldn't be read of them then
 
     # ------------------------------------------------------------------ lifecycle
     async def start(self) -> None:
@@ -165,8 +166,9 @@ class Home:
 
     def add_homebridge(self) -> list[str]:
         """Take the keys of Homebridge bridges we're paired with that we don't know yet (a new child bridge)."""
+        self._key_problems = problems = []
         try:
-            added, differ = add_homebridge(self.identity, self.cfg.homebridge)
+            added, differ = add_homebridge(self.identity, self.cfg.homebridge, problems)
         except Exception:
             log.exception("reading Homebridge's pairing files")
             return []
@@ -202,9 +204,14 @@ class Home:
                 continue
             if now - self._unkeyed[aid] >= KEY_GIVE_UP or not self.cfg.homebridge:
                 self._unkeyed_warned.add(aid)
+                if not self.cfg.homebridge:
+                    where = ""
+                elif self._key_problems:
+                    where = f", and Homebridge's pairing files couldn't all be read ({problems_text(self._key_problems)})"
+                else:
+                    where = " or in Homebridge's pairing files (not paired with our controller?)"
                 log.warning("%s (%s, %s): paired with a home, but there is no key for it in the identity file%s",
-                            getattr(d, "name", "?"), getattr(d, "model", "?"), aid,
-                            " or in Homebridge's pairing files (not paired with our controller?)" if self.cfg.homebridge else "")
+                            getattr(d, "name", "?"), getattr(d, "model", "?"), aid, where)
 
     async def run(self) -> None:
         """Start a link for each accessory we hold a key for, as it shows up on the network."""
