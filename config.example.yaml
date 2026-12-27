@@ -47,8 +47,8 @@ default_room: Home           # for accessories no layout names yet
 #   days: 7
 #   max_mb: 3000     # the whole folder; the oldest go first
 #   quiet_hours: 24  # pictures of motion that showed no real change go after this long (0 = kept like the rest)
-#   live:            # Ring cameras through Scrypted: keep looking while the camera's own sensor is deaf (about 45 s after
-#                    # each alert), with its live stream held open. The address: Scrypted, the camera, "RTSP Rebroadcast Url (Muted)"
+#   live:            # Ring cameras through Scrypted: on movement look at the live video until a minute after the last
+#                    # change (the camera's own sensor is deaf meanwhile). The address: Scrypted, the camera, "RTSP Rebroadcast Url (Muted)"
 #     Outside/Front Door: "rtsp://127.0.0.1:12345/0123456789abcdef"
 
 log_level: INFO

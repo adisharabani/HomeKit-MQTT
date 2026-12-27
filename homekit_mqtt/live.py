@@ -1,64 +1,81 @@
-"""Keep a camera's live stream running: a bare RTSP client that asks for the video and throws it away.
+"""Pictures straight from a camera's live stream (RTSP), for as long as somebody takes them.
 
-A Ring camera's stills are only fresh while its live stream runs; otherwise it answers with a cloud still that
-changes every 20-30 s. Scrypted runs the stream while anybody is watching, and gives each camera an RTSP address of
-its own (its "RTSP Rebroadcast Url (Muted)"). Being connected there is enough, so nothing is decoded here: the
-pictures still come from the camera's HomeKit still, which Scrypted then takes from the running stream."""
+The stream is open exactly while frames() is being read: a Ring camera's own motion sensor says nothing while its
+video is watched, so an open stream nobody looks at is a blind camera. Only the key frames are decoded (a Ring camera
+sends one every 2 s, and each is a whole picture), which costs next to nothing.
+
+Scrypted gives each camera such an address: "RTSP Rebroadcast Url (Muted)". It is never logged: it is all it takes to look."""
 
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
-from urllib.parse import urlsplit
+import threading
+import time
+from typing import AsyncIterator
 
 log = logging.getLogger("homekit_mqtt.live")
 
-SILENT = 20.0        # seconds without an answer or any video: the connection is given up
-AGAIN = 5.0          # seconds before another try when the stream ended or couldn't be had
+SILENT = 15.0        # seconds to wait for the stream to open, or for its next picture, before giving it up
+CLOSING = 20.0       # seconds the reader may take to let go of the stream before that is worth a warning
+APART = 1.0          # seconds between two pictures at least
 
 
-def track(url: str, sdp: str) -> str:
-    """The address of the video track that a stream's description (SDP) names."""
-    video = False
-    for line in sdp.splitlines():
-        if line.startswith("m="):
-            video = line.startswith("m=video")
-        elif video and line.startswith("a=control:"):
-            control = line[len("a=control:"):].strip()
-            return control if "://" in control else url.rstrip("/") + "/" + control
-    raise ValueError("the stream has no video")
-
-
-async def watch(url: str) -> None:
-    """Connect, play, and read until the stream ends (or this is cancelled)."""
-    at = urlsplit(url)
-    reader, writer = await asyncio.wait_for(asyncio.open_connection(at.hostname, at.port or 554), SILENT)
+def _read(url: str, stop: threading.Event, taken: list[float], give) -> None:
+    """The reader's thread: key frames as JPEG to `give`, None at the end. It ends when told to, when the stream
+    does, or when nobody has taken a picture for a while (`taken`: when the last one was)."""
     try:
-        async def ask(n: int, method: str, target: str, *headers: str) -> tuple[dict, str]:
-            writer.write("\r\n".join([f"{method} {target} RTSP/1.0", f"CSeq: {n}", *headers, "", ""]).encode())
-            await writer.drain()
-            first, *rest = (await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), SILENT)).decode().strip().split("\r\n")
-            if first.split(" ")[1:2] != ["200"]:
-                raise ValueError(f"{method}: {first}")
-            got = {k.strip().lower(): v.strip() for k, _, v in (h.partition(":") for h in rest)}
-            size = int(got.get("content-length") or 0)
-            return got, (await asyncio.wait_for(reader.readexactly(size), SILENT)).decode() if size else ""
-
-        _, sdp = await ask(1, "DESCRIBE", url, "Accept: application/sdp")
-        got, _ = await ask(2, "SETUP", track(url, sdp), "Transport: RTP/AVP/TCP;unicast;interleaved=0-1")
-        await ask(3, "PLAY", url, "Session: " + got.get("session", "").split(";")[0])
-        while await asyncio.wait_for(reader.read(65536), SILENT):
-            pass
+        import av
+        with av.open(url, options={"rtsp_transport": "tcp"} if url.startswith("rtsp") else {}, timeout=SILENT) as box:
+            video = box.streams.video[0]
+            video.codec_context.skip_frame = "NONKEY"
+            last = 0.0
+            for packet in box.demux(video):
+                if stop.is_set() or time.monotonic() - taken[0] > 2 * SILENT:
+                    break
+                if not packet.is_keyframe:
+                    continue
+                for frame in packet.decode():
+                    if last and time.monotonic() - last < APART:
+                        continue
+                    last = time.monotonic()
+                    out = io.BytesIO()
+                    frame.to_image().save(out, "JPEG", quality=85)
+                    give(out.getvalue())
+    except Exception as e:      # no such stream, cut off, no decoder: the reader sees that it ended
+        log.warning("live stream: %s", type(e).__name__)
     finally:
-        writer.close()
+        give(None)
 
 
-async def hold(camera: str, url: str) -> None:
-    """Keep the camera's stream running until cancelled. (The address is never logged: it is all it takes to look.)"""
-    while True:
+async def frames(url: str) -> AsyncIterator[bytes]:
+    """The stream's pictures as they come, the newest only (a slow reader skips some). Use it with
+    contextlib.aclosing: closing it closes the stream, and waits until it is closed."""
+    loop, queue = asyncio.get_running_loop(), asyncio.Queue()
+    stop, taken = threading.Event(), [time.monotonic()]
+
+    def give(data: bytes | None) -> None:
         try:
-            await watch(url)
-            log.info("%s: the live stream ended", camera)
-        except (OSError, ValueError, EOFError, asyncio.TimeoutError, asyncio.LimitOverrunError) as e:
-            log.warning("%s: no live stream (%s)", camera, type(e).__name__)
-        await asyncio.sleep(AGAIN)
+            loop.call_soon_threadsafe(queue.put_nowait, data)
+        except RuntimeError:        # the loop is gone: so is the reader
+            stop.set()
+    reader = loop.run_in_executor(None, _read, url, stop, taken, give)
+    try:
+        while True:
+            try:
+                async with asyncio.timeout(2 * SILENT):
+                    data = await queue.get()
+            except TimeoutError:
+                return
+            while not queue.empty() and data is not None:
+                data = queue.get_nowait()
+            if data is None:
+                return
+            taken[0] = time.monotonic()
+            yield data
+    finally:
+        stop.set()
+        _, left = await asyncio.wait([reader], timeout=CLOSING)
+        if left:
+            log.warning("live stream: still not closed after %d s", CLOSING)
