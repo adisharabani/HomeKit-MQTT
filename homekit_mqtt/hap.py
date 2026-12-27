@@ -16,7 +16,6 @@ from typing import Callable
 
 from aiohomekit import hkjson
 from aiohomekit.characteristic_cache import CharacteristicCacheMemory
-from aiohomekit.controller.ip import IpController
 from aiohomekit.controller.ip.pairing import IpPairing
 from aiohomekit.exceptions import (
     AccessoryDisconnectedError,
@@ -35,6 +34,7 @@ from zeroconf.asyncio import AsyncServiceBrowser, AsyncServiceInfo, AsyncZerocon
 from .config import Config
 from .identity import Controller, Identity, add_homebridge, problems_text
 from .layout import Accessory, Char, parse_accessories
+from .linklocal import Controller as IpController
 
 log = logging.getLogger("homekit_mqtt.hap")
 

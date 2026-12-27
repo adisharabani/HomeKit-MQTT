@@ -16,6 +16,9 @@ on an always-on machine (a Raspberry Pi), so the feed doesn't depend on an iPad 
 It needs the home's controller keys, exported once from Apple's keychain — see
 [Getting the keys](#getting-the-keys). **Read [Security](#security) first.**
 
+An accessory that lost its IPv4 address (DHCP failed after a Wi-Fi drop) is reached on its IPv6 link-local address
+instead, if it announces one (`linklocal.py`); its ordinary address is always tried first.
+
 ## The feed
 
 Everything is retained unless noted; values are plain text (`1`, `0`, `21.5`).
