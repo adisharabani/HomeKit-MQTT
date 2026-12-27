@@ -15,6 +15,9 @@ it is judged against the camera's last settled scene instead: the last picture o
 and stayed becomes the new settled scene, and someone standing still from the first picture on is a change. A
 settled scene older than STALE (the sun moved, night came) judges nothing: the run's own pictures decide then.
 
+A Ring camera's small stills between two runs (Scores.aside: the caller says which) are judged by a Stills scorer
+instead, against other small ones only: next to its full-size pictures their colours and sharpness look like a change.
+
 A broken picture (broken()) is left out: no score, no verdict, and the next one is compared with the one before it.
 
 Scores are worked out once, in the order the pictures were taken, and kept per camera and day:
@@ -50,6 +53,8 @@ W, H, CW, CH = 160, 90, 20, 15
 FLOOR, TIMES, MEMORY = 10, 2.0, 40     # a cell changed: by FLOOR at least, and TIMES what it usually does (+3)
 USUAL = 0.7                            # …"usually": in most of the last pairs (people coming and going for a while are not flicker)
 RUN_GAP = 20.0                         # seconds between two pictures from which the later one starts a new run
+SMALL = 640                            # a picture this wide at most is a small one (a Ring camera's cloud still)
+STILL_GAP = 90.0                       # seconds: a still is compared with the small one before it up to this old
 STALE = 1800.0                         # a settled scene older than this judges nothing
 VERSION = 4                            # of the way of scoring: another one scores everything again
 DETECT_BACK = 600.0                    # seconds: the detector looks at pictures no older than this (scoring a camera
@@ -116,6 +121,15 @@ def broken(file: str) -> bool:
         return False
     last = rows[-1]
     return sum(abs(last[x] - last[x + 1]) for x in range(w - 1)) / (w - 1) >= BROKEN_ACROSS
+
+
+def small(file: str) -> bool:
+    from PIL import Image
+    try:
+        with Image.open(file) as im:
+            return im.size[0] <= SMALL
+    except Exception:
+        return False
 
 
 def cells(a, b) -> bytes:
@@ -186,6 +200,16 @@ class Scorer:
         return score, real
 
 
+class Stills(Scorer):
+    """A camera's small stills. A real change is unlike the one before (STILL_GAP old at most) and unlike the settled
+    scene too: the scene emptying again is none."""
+
+    def score(self, file: str, t: float = 0.0) -> tuple[float | None, bool]:
+        recent, settled = t - self.prev_t <= STILL_GAP, self.differs(file, t)
+        score, _ = super().score(file, t)
+        return score, score is not None and recent and score >= self.real and settled is not False
+
+
 class Scores:
     def __init__(self, root: str, settings=lambda camera: {}) -> None:
         self.root, self.settings = root, settings      # settings(camera) -> {"sensitivity", "zone"}
@@ -195,6 +219,8 @@ class Scores:
         self.before: dict[str, list | None] = {}        # camera -> what the detector found in its picture before
         self.found = detect.found                       # (file) -> what the picture shows
         self.scorers: dict[str, Scorer] = {}
+        self.stills: dict[str, Stills] = {}
+        self.aside: set[tuple[str, str, str]] = set()   # (camera, day, name) of the pictures its Stills scorer judges
         self.ok: bool | None = None                      # is Pillow here
 
     def _file(self, camera: str, day: str) -> str:
@@ -240,9 +266,9 @@ class Scores:
     def _time(day: str, name: str) -> float:
         return time.mktime(time.strptime(day + name[:6], "%Y-%m-%d%H%M%S"))
 
-    def _scorer(self, camera: str) -> Scorer:
+    def _scorer(self, camera: str, kind=Scorer) -> Scorer:
         st = self.settings(camera) or {}
-        return Scorer(threshold(st.get("sensitivity", 5)), zone_cells(st.get("zone")))
+        return kind(threshold(st.get("sensitivity", 5)), zone_cells(st.get("zone")))
 
     def update(self, camera: str, most: int = 100000) -> int:
         """Score the camera's pictures that have none yet (`most` at a time); how many were scored."""
@@ -264,17 +290,30 @@ class Scores:
             # (after a restart: the pictures just before teach the scorer what this camera usually does, again)
             if camera not in self.scorers:
                 self.scorers[camera] = sc = self._scorer(camera)
+                self.stills[camera] = self._scorer(camera, Stills)
                 before = [(d, n) for d in days if d <= first[0] for n in self._pictures(camera, d) if (d, n) < first]
                 for d, n in before[-(MEMORY + 1):]:
-                    sc.score(os.path.join(folder, d, n), self._time(d, n))
+                    f = os.path.join(folder, d, n)
+                    sc.score(f, self._time(d, n))
+                    if small(f):
+                        self.stills[camera].score(f, self._time(d, n))
                     self._day(camera, d)
                     self.before[camera] = (self.seen[(camera, d)].get(n) or [None, None])[1]
-            sc, dirty = self.scorers[camera], set()
+            dirty = set()
             st = self.settings(camera) or {}
             look = bool(st.get("detect")) and detect.ready()
             least, zone = detect.least(st.get("sensitivity", 5)), zone_cells(st.get("zone"))
             for d, n in todo[:most]:
-                score, real = sc.score(os.path.join(folder, d, n), self._time(d, n))
+                f, sc, aside = os.path.join(folder, d, n), self.scorers[camera], (camera, d, n) in self.aside
+                if small(f):                    # (its stills know the small ones of its runs too)
+                    still = self.stills[camera].score(f, self._time(d, n))
+                    aside = aside and still
+                else:
+                    aside = False
+                self.aside.discard((camera, d, n))
+                score, real = aside or sc.score(f, self._time(d, n))
+                if aside:
+                    sc = self.stills[camera]
                 if look:
                     self._day(camera, d)
                     old = self.seen[(camera, d)].get(n)

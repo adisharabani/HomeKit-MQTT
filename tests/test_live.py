@@ -32,7 +32,7 @@ def _setup(tmp_path, monkeypatch, verdicts, quiet=1.0, most=30.0, streams=None):
         finally:
             stream.append("closed")
 
-    async def save(camera, reason, gap=True, data=None):
+    async def save(camera, reason, gap=True, data=None, still=False):
         path = await stills(camera, reason, gap)
         if data is None:
             stream.append("still")
@@ -65,14 +65,14 @@ def test_quiet_a_while_and_the_stream_is_closed(tmp_path, monkeypatch):
 
 def test_every_change_starts_the_quiet_minute_again(tmp_path, monkeypatch):
     # the gate, 27 Dec: the street set the sensor off, and somebody came long after it went silent
-    s, pics, clean, _, stream = _setup(tmp_path, monkeypatch, {7: True, 14: True})
+    s, pics, clean, _, stream = _setup(tmp_path, monkeypatch, {5: True, 10: True}, quiet=1.2)
 
     async def go():
         _sensor(s)
-        await asyncio.sleep(2.0)
-        assert s.moving and stream == ["open"] and clean == [True, False, True, False]
-        await asyncio.sleep(1.0)
-        assert not s.moving and stream == ["open", "closed"]
+        await asyncio.sleep(1.9)                             # (the first change alone would have ended by now)
+        assert s.moving and stream == ["open"] and clean[:3] == [True, False, True]
+        await asyncio.sleep(1.6)
+        assert not s.moving and stream == ["open", "closed"] and clean == [True, False, True, False]
     asyncio.run(go())
 
 

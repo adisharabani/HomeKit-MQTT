@@ -154,6 +154,8 @@ def _clean_snaps(tmp_path, scenes, **settings):
 
 
 def test_ring_pictures_go_on_until_it_is_quiet_and_the_clean_alert_follows_them(tmp_path, monkeypatch):
+    from homekit_mqtt import snapshots as _s
+    monkeypatch.setattr(_s, "DEAF", 0)
     from homekit_mqtt import snapshots
     monkeypatch.setattr(snapshots, "RING_MIN", 3.0)
     monkeypatch.setattr(snapshots, "RING_WINDOW", 12.0)
@@ -425,6 +427,7 @@ def test_a_ring_is_a_run_of_pictures_judged_like_any_other(tmp_path, monkeypatch
 def _scripted(tmp_path, monkeypatch, verdicts, differs):
     """A Ring camera whose pictures' verdicts (real change?) and likeness to the settled scene come from lists."""
     from homekit_mqtt import snapshots
+    monkeypatch.setattr(snapshots, "DEAF", 0)            # (the stills after a run: test_stills.py)
     monkeypatch.setattr(snapshots, "RING_MIN", 0.0)
     monkeypatch.setattr(snapshots, "QUIET", 2)
     monkeypatch.setattr(snapshots, "EXTRA_AFTER", 0)
@@ -436,7 +439,7 @@ def _scripted(tmp_path, monkeypatch, verdicts, differs):
     folder = os.path.join(tmp_path, "pics")
     os.makedirs(folder, exist_ok=True)
 
-    async def save(camera, reason, gap=True):
+    async def save(camera, reason, gap=True, still=False):
         p = os.path.join(folder, f"{len(pics):03d}-{reason}.jpg")
         open(p, "wb").write(JPEG)
         pics.append(p)

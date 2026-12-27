@@ -30,6 +30,9 @@ a real change:
         its sensor says "movement", and ends with the sensor's. No real change: no clean alert, however long
         the sensor goes on.
 
+        After that its stills are asked for until the sensor can go off again (_stills): one every 10 s or so, so
+        somebody quick may pass between two, but somebody who stays a little makes the alert.
+
         With its live stream's address in the config ("live") its sensor only starts the run (_live): the pictures
         then come from the stream itself, one every 2 s, until LIVE_QUIET seconds after the last real change.
         While its video is watched the sensor says nothing, so the stream is open only while its pictures are judged.
@@ -68,7 +71,7 @@ from contextlib import aclosing
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable
 
-from .camscore import RUN_GAP, SHOT, Scores, threshold
+from .camscore import RUN_GAP, SHOT, SMALL, Scores, threshold
 from .layout import Accessory
 from .live import frames
 
@@ -79,7 +82,6 @@ MOTION, BELL = "22", "73"  # Motion Detected, Programmable Switch Event
 PRUNE_EVERY = 3600.0
 RING_WINDOW, RING_MIN, QUIET = 65.0, 10.0, 3
 EXTRA_AFTER = 0.5        # seconds: a Ring run takes one more picture this soon after its first full-size one (0 = not)
-SMALL = 640              # …full-size = wider than this (a Ring camera first answers with its small cloud still)
 LINGER_EVERY = 4.0       # seconds between a Ring run's pictures once it is calm and only goes on because the sensor
                          # still says movement (mostly street traffic); the calm ones of a run with nothing real
                          # yet are not kept (about 290 sensor alerts a day at the gate: 15 pictures each was too many)
@@ -90,6 +92,9 @@ WATCH = 300.0            # seconds: a Ring run that ends calm, but with somethin
                          # the alert off; real movement in one, or the camera's own sensor, starts the alert again
 WATCH_EVERY = 6.0        # …a picture this often at most while watching (an idle Ring camera's still changes every 20-30 s)
 WATCH_KEEP = 30.0        # …of the calm pictures while watching only one this often is kept (the rest showed nothing)
+DEAF = 70.0              # seconds from a Ring camera's sensor going off until it can go off again (66 at least, of 1,700)
+STILL_EVERY = 5.0        # …once its run is over, a still is asked for this often until then: no live stream needed (its
+                         # bell answers one press only while one is open), but a new one comes only every 10 s or so
 LIVE_QUIET = 60.0        # seconds without a real change after which a live run ends (its video closed, its sensor back)
 LIVE_MOST = 600.0        # …and the longest one, whatever changes (sun and shadows; Ring itself ends a video at about 12 min)
 LIVE_CALM = 10.0         # …seconds without a real change after which its clean alert ends (the looking goes on)
@@ -157,6 +162,7 @@ class Snapshots:
         self.moving: dict[str, object] = {}                  # camera → the run of pictures of its movement now (a token)
         self.last_score: dict[str, float] = {}               # camera → the change score of its last judged picture
         self.bell_until: dict[str, float] = {}               # camera → its bell rang: pictures are "-bell" until then
+        self.sensed: dict[str, float] = {}                   # camera → when its own sensor last went off
         self.closed: dict[str, float] = {}                   # camera → when its live run ended (until its sensor's next word)
         self.poke: dict[str, asyncio.Event] = {}              # camera → set when its sensor says movement during a run
         self.motion_out: Callable[[str, int, int, object], None] | None = None   # a camera's Motion Detected, to publish
@@ -224,6 +230,7 @@ class Snapshots:
             if on and camera not in self.raw_since:
                 self.raw_since[camera] = now
                 self._alert(camera, "raw", now, None)
+                self.sensed[camera] = now
                 if camera in self.closed:               # (how soon a Ring's sensor is back after its video closed)
                     log.info("%s: its sensor went off %d s after its video was closed", camera, now - self.closed.pop(camera))
             elif not on and camera in self.raw_since:
@@ -250,6 +257,39 @@ class Snapshots:
         if camera in self.cfg.live and self.settings(camera)["kind"] == "ring" and await self._live(camera, token):
             return
         await self._motion(camera, token)
+        if self.settings(camera)["kind"] == "ring" and camera not in self.moving and \
+                time.time() < self.sensed.get(camera, 0) + DEAF:
+            await self._stills(camera, token)
+
+    async def _stills(self, camera: str, token: object) -> None:
+        """A Ring camera's sensor is deaf for a while after its run: its stills are judged meanwhile. Its sensor or
+        its bell after all: a run again, at once."""
+        self.moving[camera], poke, last_real = token, asyncio.Event(), None
+        self.poke[camera] = poke
+        try:
+            while time.time() < self.sensed.get(camera, 0) + DEAF and not poke.is_set():
+                try:
+                    await asyncio.wait_for(poke.wait(), STILL_EVERY)
+                    break
+                except asyncio.TimeoutError:
+                    pass
+                at = time.time()
+                path = await self.save(camera, "motion", gap=False, still=True)      # (None: the same still as before)
+                real = await self._real(camera, path) if path else None
+                if real:
+                    last_real = at
+                    self._clean(camera, True, at)
+                elif last_real and at - last_real >= 2 * STILL_EVERY:
+                    self._clean(camera, False, last_real + self.cfg.every)
+        finally:
+            if self.poke.get(camera) is poke:
+                del self.poke[camera]
+            if self.moving.get(camera) is token:
+                del self.moving[camera]
+            self._clean(camera, False, last_real + self.cfg.every if last_real else time.time())
+        if poke.is_set() and camera not in self.moving:
+            self.moving[camera] = token = object()
+            self._spawn(self._run(camera, token))
 
     async def _live(self, camera: str, token: object) -> bool:
         """A Ring camera's run from its live stream: every picture is judged, a real change makes the clean alert,
@@ -557,8 +597,10 @@ class Snapshots:
             raise ValueError("the camera sent no picture")
         return data
 
-    async def save(self, camera: str, reason: str, gap: bool = True, data: bytes | None = None) -> str | None:
-        """A picture for the record (`data`: this one, else the camera is asked for one). None when it isn't taken: too soon after the last, the day is full, one is
+    async def save(self, camera: str, reason: str, gap: bool = True, data: bytes | None = None,
+                   still: bool = False) -> str | None:
+        """A picture for the record (`data`: this one, else the camera is asked for one; `still`: a small one is
+        judged against the small ones). None when it isn't taken: too soon after the last, the day is full, one is
         already being taken, or the camera didn't give one."""
         now = time.time()
         day = _day(now)
@@ -580,6 +622,8 @@ class Snapshots:
                 path = os.path.join(self._folder(camera), day, name)
                 if not os.path.exists(path):
                     break
+            if still:
+                self.scores.aside.add((camera, day, name))
             await asyncio.to_thread(self._write, path, data)
         except Exception as e:      # a camera that's off, a full disk: never the bridge's problem
             log.warning("%s: no picture (%s)", camera, str(e) or type(e).__name__)
