@@ -116,6 +116,8 @@ def parse(raw: dict | None) -> Config:
         snapshots.enabled = True
     if snapshots.per_day < 1 or snapshots.days < 1 or snapshots.max_mb < 1:
         raise ConfigError("snapshots: per_day, days and max_mb must be at least 1")
+    if any(not str(u).startswith("rtsp://") for u in snapshots.live.values()):
+        raise ConfigError("snapshots.live: expected  <Room>/<Accessory>: rtsp://…")
     cfg = Config(
         identity=str(raw.get("identity", Config.identity)), state=str(raw.get("state", Config.state)), mqtt=mqtt,
         poll=_number(raw, "poll", 300, 5), refresh=_number(raw, "refresh", 3600, 60),
