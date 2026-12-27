@@ -153,6 +153,21 @@ def test_pictures_of_a_real_stream_and_its_reader_ends_with_us(tmp_path, monkeyp
     asyncio.run(go())
 
 
+def test_a_frame_with_a_part_missing_is_damaged():
+    # the gate, 27 Dec 12:22: the first frame's bottom was plain green, and that made an alert
+    av = pytest.importorskip("av")
+    from PIL import Image
+
+    def frame(gone):
+        f = av.VideoFrame.from_image(Image.new("RGB", (320, 180), (0, 0, 0))).reformat(format="yuv420p")
+        for plane in f.planes:
+            rows = [bytes(plane)[y * plane.line_size:(y + 1) * plane.line_size] for y in range(plane.height)]
+            keep = plane.height - round(plane.height * gone)
+            plane.update(b"".join(rows[:keep]) + bytes(plane.line_size * (plane.height - keep)))
+        return f
+    assert live.damaged(frame(0.07)) and not live.damaged(frame(0))       # (a black night is not damage)
+
+
 def test_live_config():
     assert config.parse({"snapshots": {"live": {"A/B": "rtsp://h/x"}}}).snapshots.live == {"A/B": "rtsp://h/x"}
     with pytest.raises(config.ConfigError):

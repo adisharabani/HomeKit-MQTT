@@ -22,6 +22,20 @@ CLOSING = 20.0       # seconds the reader may take to let go of the stream befor
 APART = 1.0          # seconds between two pictures at least
 
 
+def damaged(frame) -> bool:
+    """A frame of which a part never arrived (a stream's first one often is): the decoder says so, or leaves the
+    rest of it empty, which is no colour a camera sends (both colour planes 0: bright green)."""
+    if getattr(frame, "is_corrupt", False):
+        return True
+    if not frame.format.name.startswith("yuv"):
+        return False
+    for plane in list(frame.planes)[1:3]:
+        row = bytes(plane)[(plane.height - 1) * plane.line_size:][:plane.width]
+        if sum(v < 8 for v in row) < len(row) / 4:
+            return False
+    return True
+
+
 def _read(url: str, stop: threading.Event, taken: list[float], give) -> None:
     """The reader's thread: key frames as JPEG to `give`, None at the end. It ends when told to, when the stream
     does, or when nobody has taken a picture for a while (`taken`: when the last one was)."""
@@ -37,7 +51,7 @@ def _read(url: str, stop: threading.Event, taken: list[float], give) -> None:
                 if not packet.is_keyframe:
                     continue
                 for frame in packet.decode():
-                    if last and time.monotonic() - last < APART:
+                    if damaged(frame) or (last and time.monotonic() - last < APART):
                         continue
                     last = time.monotonic()
                     out = io.BytesIO()
