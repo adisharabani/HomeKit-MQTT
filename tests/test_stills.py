@@ -83,3 +83,26 @@ def test_stills_are_judged_among_the_small_pictures(tmp_path):
     assert shot("100050", small, True)                 # somebody else is
     assert not shot("100100", small, False)
     assert not s.aside
+
+
+def test_pictures_go_by_when_they_were_seen(tmp_path):
+    # the gate, 28 Dec 14:01: a picture asked for at 14:01:50 showed Roni as they passed, some 10 s before
+    from PIL import Image
+    from tests.test_snapshots import _snaps
+    s, _, _ = _snaps(tmp_path)
+    cam = "Home/Doorbell Cam"
+
+    def pic(w):
+        out = io.BytesIO()
+        Image.new("RGB", (w, w * 9 // 16)).save(out, "JPEG")
+        return out.getvalue()
+    small, full = pic(640), pic(1920)
+    assert s._seen(cam, full, 1000.0) == 1000.0                     # not a Ring: as asked
+    s.set_settings(cam, {"kind": "ring"})
+    assert s._seen(cam, small, 1000.0) == 1000.0                    # its cloud still
+    assert s._seen(cam, full, 1002.0) == 1002.0                     # the stream starts: nothing older
+    assert s._seen(cam, full, 1006.0) == 1002.0
+    assert s._seen(cam, full, 1020.0) == 1020.0 - snapshots.BUFFER
+    assert s._seen(cam, small, 1030.0) == 1030.0                    # it ended
+    assert s._seen(cam, full, 1032.0) == 1032.0                     # …and starts again
+    assert s._time_of("/x/2026-12-28/140137-motion.jpg") % 60 == 37

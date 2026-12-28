@@ -62,6 +62,7 @@ cleaned). The whole folder never grows past `max_mb`: the oldest pictures go fir
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import logging
 import os
@@ -82,7 +83,7 @@ MOTION, BELL = "22", "73"  # Motion Detected, Programmable Switch Event
 PRUNE_EVERY = 3600.0
 RING_WINDOW, RING_MIN, QUIET = 65.0, 10.0, 3
 EXTRA_AFTER = 0.5        # seconds: a Ring run takes one more picture this soon after its first full-size one (0 = not)
-LINGER_EVERY = 4.0       # seconds between a Ring run's pictures once it is calm and only goes on because the sensor
+LINGER_EVERY = 2.0       # seconds between a Ring run's pictures once it is calm and only goes on because the sensor
                          # still says movement (mostly street traffic); the calm ones of a run with nothing real
                          # yet are not kept (about 290 sensor alerts a day at the gate: 15 pictures each was too many)
 CALM_SHARE = 0.5         # a run's picture counts as calm below this share of the real-change score only: a near miss
@@ -92,7 +93,10 @@ WATCH = 300.0            # seconds: a Ring run that ends calm, but with somethin
                          # the alert off; real movement in one, or the camera's own sensor, starts the alert again
 WATCH_EVERY = 6.0        # …a picture this often at most while watching (an idle Ring camera's still changes every 20-30 s)
 WATCH_KEEP = 30.0        # …of the calm pictures while watching only one this often is kept (the rest showed nothing)
-DEAF = 70.0              # seconds from a Ring camera's sensor going off until it can go off again (66 at least, of 1,700)
+BUFFER = 8.7             # seconds: while a Ring camera's stream runs, Scrypted answers with the oldest whole picture of
+                         # the 10 s it keeps, not the newest (measured at the gate: 7.7 to 9.4 s old). Pictures go by
+                         # when they were seen, not by when they were asked for (_seen)
+DEAF = 75.0              # seconds from a Ring camera's sensor going off until it can go off again (66 at least, of 1,700)
 STILL_EVERY = 5.0        # …once its run is over, a still is asked for this often until then: no live stream needed (its
                          # bell answers one press only while one is open), but a new one comes only every 10 s or so
 LIVE_QUIET = 60.0        # seconds without a real change after which a live run ends (its video closed, its sensor back)
@@ -162,6 +166,7 @@ class Snapshots:
         self.moving: dict[str, object] = {}                  # camera → the run of pictures of its movement now (a token)
         self.last_score: dict[str, float] = {}               # camera → the change score of its last judged picture
         self.bell_until: dict[str, float] = {}               # camera → its bell rang: pictures are "-bell" until then
+        self.streaming: dict[str, tuple[float, float]] = {}  # Ring camera → its stream's (first, last) full-size picture
         self.sensed: dict[str, float] = {}                   # camera → when its own sensor last went off
         self.closed: dict[str, float] = {}                   # camera → when its live run ended (until its sensor's next word)
         self.poke: dict[str, asyncio.Event] = {}              # camera → set when its sensor says movement during a run
@@ -264,23 +269,31 @@ class Snapshots:
     async def _stills(self, camera: str, token: object) -> None:
         """A Ring camera's sensor is deaf for a while after its run: its stills are judged meanwhile. Its sensor or
         its bell after all: a run again, at once."""
-        self.moving[camera], poke, last_real = token, asyncio.Event(), None
+        self.moving[camera], poke, last_real, every, kept = token, asyncio.Event(), None, STILL_EVERY, 0.0
         self.poke[camera] = poke
         try:
             while time.time() < self.sensed.get(camera, 0) + DEAF and not poke.is_set():
                 try:
-                    await asyncio.wait_for(poke.wait(), STILL_EVERY)
+                    await asyncio.wait_for(poke.wait(), every)
                     break
                 except asyncio.TimeoutError:
                     pass
-                at = time.time()
                 path = await self.save(camera, "motion", gap=False, still=True)      # (None: the same still as before)
+                at = self._time_of(path)
                 real = await self._real(camera, path) if path else None
+                every = self.cfg.every or STILL_EVERY
+                if not path or _width(path) <= SMALL:
+                    every = STILL_EVERY         # (full-size: its stream still runs, and has a new one every 2 s)
                 if real:
                     last_real = at
                     self._clean(camera, True, at)
                 elif last_real and at - last_real >= 2 * STILL_EVERY:
                     self._clean(camera, False, last_real + self.cfg.every)
+                if path and (real or at - kept >= LIVE_KEEP or (last_real and at - last_real < LIVE_CALM)
+                             or self.last_score.pop(camera, 0.0) >= 1):
+                    kept = at
+                elif path and real is False:
+                    self._drop(camera, path)
         finally:
             if self.poke.get(camera) is poke:
                 del self.poke[camera]
@@ -364,8 +377,8 @@ class Snapshots:
                         pass
                     poked = poke.is_set()
                     poke.clear()
-                    at = time.time()
                     path = await self.save(camera, why(), gap=False)
+                    at = self._time_of(path)
                     real = await self._real(camera, path) if path else None
                     w = _width(path) if path else 0
                     if w and (w <= SMALL or (last_w and w != last_w)):
@@ -408,11 +421,12 @@ class Snapshots:
                         break
                     await asyncio.sleep(0.4)
                     first = await self.save(camera, why(), gap=False)
-                shots = [(time.time(), first)]
+                shots = [(self._time_of(first), first)]
                 if ring and EXTRA_AFTER and not extra and shots[0][1] and _width(shots[0][1]) > SMALL:
                     extra = True            # the first full-size picture of a Ring run often comes out half broken
                     await asyncio.sleep(EXTRA_AFTER)                    # (an incomplete first frame of the stream):
-                    shots.append((time.time(), await self.save(camera, why(), gap=False)))     # another, right after
+                    another = await self.save(camera, why(), gap=False)
+                    shots.append((self._time_of(another), another))     # another, right after
                 for at, path in shots:
                     real = await self._real(camera, path) if path else None
                     if ring and real is not None and last_w > SMALL and 0 < _width(path) <= SMALL:
@@ -454,6 +468,35 @@ class Snapshots:
             if self.moving.get(camera) is token:        # the run is over: movement said again starts a new one
                 del self.moving[camera]
             self._clean(camera, False, last_real + every if ring and last_real else time.time())
+
+    def _seen(self, camera: str, data: bytes, now: float) -> float:
+        """When a Ring camera saw the picture it gave when asked at `now`: see BUFFER. As its stream starts there is
+        nothing that old yet, so none is older than the stream's first."""
+        if self.settings(camera)["kind"] != "ring":
+            return now
+        try:
+            from PIL import Image
+            with Image.open(io.BytesIO(data)) as im:
+                full = im.size[0] > SMALL
+        except Exception:
+            return now
+        if not full:
+            self.streaming.pop(camera, None)
+            return now
+        first, last = self.streaming.get(camera, (now, now))
+        if now - last > RUN_GAP:
+            first = now
+        self.streaming[camera] = first, now
+        return max(first, now - BUFFER)
+
+    @staticmethod
+    def _time_of(path: str | None) -> float:
+        """When a saved picture was seen (now, when there is none)."""
+        try:
+            day, name = path.split(os.sep)[-2:]
+            return time.mktime(time.strptime(day + name[:6], "%Y-%m-%d%H%M%S"))
+        except (AttributeError, ValueError):
+            return time.time()
 
     def _drop(self, camera: str, path: str) -> None:
         """A picture that showed nothing while watching: gone at once (its score stays noted)."""
@@ -612,18 +655,22 @@ class Snapshots:
             return None
         self.busy.add(camera)
         try:
-            data = data or await self._grab(camera)
+            seen = now
+            if not data:
+                data = await self._grab(camera)
+                seen = self._seen(camera, data, now)
+            shot_day = _day(seen)
             mark = hash(bytes(data))                                # (a camera answers with a bytearray)
             if not gap and self.same.get(camera) == mark:           # within a run: the camera sent the very same
                 return None                                         # picture again (it hadn't a newer one yet)
             self.same[camera] = mark
             for later in range(5):          # names go by the second: two pictures within one never overwrite
-                name = time.strftime("%H%M%S", time.localtime(now + later)) + f"-{reason}.jpg"
-                path = os.path.join(self._folder(camera), day, name)
+                name = time.strftime("%H%M%S", time.localtime(seen + later)) + f"-{reason}.jpg"
+                path = os.path.join(self._folder(camera), shot_day, name)
                 if not os.path.exists(path):
                     break
             if still:
-                self.scores.aside.add((camera, day, name))
+                self.scores.aside.add((camera, shot_day, name))
             await asyncio.to_thread(self._write, path, data)
         except Exception as e:      # a camera that's off, a full disk: never the bridge's problem
             log.warning("%s: no picture (%s)", camera, str(e) or type(e).__name__)
@@ -631,13 +678,13 @@ class Snapshots:
         finally:
             self.busy.discard(camera)
         self.last[camera] = now
-        self.counts[(camera, day)] = self._count(camera, day) + 1
+        self.counts[(camera, shot_day)] = self._count(camera, shot_day) + 1
         if self.total is not None:
             self.total += len(data)
             if self.total > self.cfg.max_mb * 1_000_000:
                 await asyncio.to_thread(self.prune)
         rel = os.path.relpath(path, self.root)
-        self.publish(f"{self.prefix}$snapshot/{camera}", json.dumps({"ok": True, "file": rel, "time": int(now), "reason": reason}), False)
+        self.publish(f"{self.prefix}$snapshot/{camera}", json.dumps({"ok": True, "file": rel, "time": int(seen), "reason": reason}), False)
         return path
 
     async def command(self, topic: str, payload: str) -> bool:
@@ -663,7 +710,7 @@ class Snapshots:
         else:
             try:
                 data = await self._grab(camera)
-                now = time.time()       # kept with the day's pictures too (beyond per_day), so it can be shown later
+                now = self._seen(camera, data, time.time())     # kept with the day's pictures too (beyond per_day), so it can be shown later
                 path = os.path.join(self._folder(camera), _day(now), time.strftime("%H%M%S", time.localtime(now)) + "-request.jpg")
                 await asyncio.to_thread(self._write, path, data)
                 await asyncio.to_thread(self._write, os.path.join(self._folder(camera), "latest.jpg"), data)
