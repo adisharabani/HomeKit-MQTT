@@ -626,3 +626,13 @@ def test_a_ring_as_a_calm_run_ends_keeps_it_going_and_its_pictures_make_the_aler
         await asyncio.sleep(0.9)
         assert clean == [True]                                  # picture 6 (a bell picture) showed them
     asyncio.run(go())
+
+
+def test_a_pictures_name_keeps_the_hundredths_of_when_it_was_seen():
+    from homekit_mqtt.camscore import SHOT, seen_at, stamp
+    t = time.mktime((2027, 1, 1, 18, 2, 13, 0, 0, -1))
+    assert stamp(t + 0.456) == "180213.45" and stamp(t) == "180213.00"
+    assert all(stamp(seen_at("2027-01-01", stamp(t + k / 100) + "-motion.jpg")) == stamp(t + k / 100) for k in range(100))
+    assert seen_at("2027-01-01", "180213-motion.jpg") == t                              # an older one: whole seconds
+    assert SHOT.match("180213.45-bell.jpg")[4] == SHOT.match("180213-bell.jpg")[4] == "bell"
+    assert sorted(["180213.45-motion.jpg", "180214-motion.jpg", "180213-motion.jpg"])[0] == "180213-motion.jpg"

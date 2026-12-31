@@ -9,7 +9,7 @@ so someone at the bell makes a clean alert too.
 A camera is an accessory with a Camera RTP Stream Management service; HAP gives a still of what it sees now
 (POST /resource), nothing from the past, so the past is what was saved here:
 
-    <dir>/<Room>/<Accessory>/<YYYY-MM-DD>/<HHMMSS>-<motion|bell>.jpg     kept `days` days, `per_day` a day at most
+    <dir>/<Room>/<Accessory>/<YYYY-MM-DD>/<HHMMSS.hh>-<motion|bell>.jpg  kept `days` days, `per_day` a day at most
     <dir>/<Room>/<Accessory>/latest.jpg                                  the last one asked for
 
     <prefix>$snapshot/<Room>/<Accessory>/set   (payload: any request id)  takes one now (…-request.jpg), then
@@ -72,7 +72,7 @@ from contextlib import aclosing
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable
 
-from .camscore import RUN_GAP, SHOT, SMALL, Scores, threshold
+from .camscore import RUN_GAP, SHOT, SMALL, Scores, seen_at, stamp, threshold
 from .layout import Accessory
 from .live import frames
 
@@ -494,7 +494,7 @@ class Snapshots:
         """When a saved picture was seen (now, when there is none)."""
         try:
             day, name = path.split(os.sep)[-2:]
-            return time.mktime(time.strptime(day + name[:6], "%Y-%m-%d%H%M%S"))
+            return seen_at(day, name)
         except (AttributeError, ValueError):
             return time.time()
 
@@ -664,8 +664,8 @@ class Snapshots:
             if not gap and self.same.get(camera) == mark:           # within a run: the camera sent the very same
                 return None                                         # picture again (it hadn't a newer one yet)
             self.same[camera] = mark
-            for later in range(5):          # names go by the second: two pictures within one never overwrite
-                name = time.strftime("%H%M%S", time.localtime(seen + later)) + f"-{reason}.jpg"
+            for later in range(5):          # names go by the hundredth of a second: two never overwrite each other
+                name = stamp(seen + later / 100) + f"-{reason}.jpg"
                 path = os.path.join(self._folder(camera), shot_day, name)
                 if not os.path.exists(path):
                     break
@@ -711,7 +711,7 @@ class Snapshots:
             try:
                 data = await self._grab(camera)
                 now = self._seen(camera, data, time.time())     # kept with the day's pictures too (beyond per_day), so it can be shown later
-                path = os.path.join(self._folder(camera), _day(now), time.strftime("%H%M%S", time.localtime(now)) + "-request.jpg")
+                path = os.path.join(self._folder(camera), _day(now), stamp(now) + "-request.jpg")
                 await asyncio.to_thread(self._write, path, data)
                 await asyncio.to_thread(self._write, os.path.join(self._folder(camera), "latest.jpg"), data)
                 if self.total is not None:
@@ -809,7 +809,7 @@ a run whose only full-size picture was broken stays). A clean alert always has a
                 except (OSError, ValueError, TypeError, AttributeError):
                     continue        # (no alert notes that day: nothing is known to be quiet)
                 scored, run = self.scores.known(camera, day), []
-                at = lambda n: time.mktime(time.strptime(day + n[:6], "%Y-%m-%d%H%M%S"))
+                at = lambda n: seen_at(day, n)
                 for n in names + [None]:
                     if run and (n is None or at(n) - at(run[-1]) > RUN_GAP):
                         last = at(run[-1])

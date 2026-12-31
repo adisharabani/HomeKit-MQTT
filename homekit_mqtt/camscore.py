@@ -60,7 +60,19 @@ VERSION = 4                            # of the way of scoring: another one scor
 DETECT_BACK = 600.0                    # seconds: the detector looks at pictures no older than this (scoring a camera
                                        # again must not hold up its alerts for the minutes a week of pictures takes)
 BROKEN_ROWS, BROKEN_SAME, BROKEN_ACROSS = 0.025, 1.0, 2.0   # broken(): see there
-SHOT = re.compile(r"^(\d\d)(\d\d)(\d\d)-(motion|bell|request)\.jpg$")
+SHOT = re.compile(r"^(\d\d)(\d\d)(\d\d)(?:\.\d\d)?-(motion|bell|request)\.jpg$")
+
+
+def stamp(t: float) -> str:
+    """The start of a picture's name: when it was seen, HHMMSS and hundredths ("180213.45"). Names sort by time."""
+    c = int(t * 100 + 1e-3)         # (a hair more, so a time read back from a name gives that name)
+    return time.strftime("%H%M%S", time.localtime(c // 100)) + f".{c % 100:02d}"
+
+
+def seen_at(day: str, name: str) -> float:
+    """When the picture was seen (names from before 1 Jan 2027 are whole seconds). ValueError: not a picture's name."""
+    t = time.mktime(time.strptime(day + name[:6], "%Y-%m-%d%H%M%S"))
+    return t + int(name[7:9]) / 100 if name[6:7] == "." else t
 DAY = re.compile(r"^\d{4}-\d\d-\d\d$")
 
 
@@ -264,7 +276,7 @@ class Scores:
 
     @staticmethod
     def _time(day: str, name: str) -> float:
-        return time.mktime(time.strptime(day + name[:6], "%Y-%m-%d%H%M%S"))
+        return seen_at(day, name)
 
     def _scorer(self, camera: str, kind=Scorer) -> Scorer:
         st = self.settings(camera) or {}
